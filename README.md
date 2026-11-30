@@ -16,6 +16,7 @@ Stateless two-way order sync, as specified in [AGENTS.md](./AGENTS.md).
 - **Lifecycle**: `postDeploy` creates the `dabus-order-sync-metadata` Order custom type and, in `event/`, the `dabus-order-sync-subscription`. `preUndeploy` deletes only the subscription.
 - **Client**: `event/src/generated/dabus-client/` is generated with swagger-codegen (command in AGENTS.md). It uses camelCase models and ignores the OAuth scheme, so `src/clients/dabus.ts` converts keys to snake_case and adds the bearer token.
 - **Jobs endpoint**: `GET /service/api/dabus/jobs` requires a verified Merchant Center session for the configured project with `canViewDabusJobs` or `canManageDabusJobs` in its forwarded permission claims. Grant those permissions only to appropriate teams. `SKIP_MC_AUTH=true` bypasses authentication and authorization for local testing only.
+- **Webhook Playground endpoint**: `POST /service/api/dabus/simulate-webhook` requires a verified Merchant Center session with `canManageDabusJobs`. It runs the same inbound order update as the secret-authenticated webhook and returns the outcome and order; it is not a dry run. The same status mapping applies, and tracking numbers are not applied. The webhook secret is not required by or exposed to the Custom Application.
 
 Set `MC_APP_URL` to the public service origin (for example,
 `https://service.example.com`), not the `/service` endpoint URL. The verifier

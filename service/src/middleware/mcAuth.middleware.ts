@@ -81,3 +81,22 @@ export async function mcAuth(
 
   next();
 }
+
+export function requireDabusJobsManage(
+  request: Request,
+  _response: Response,
+  next: NextFunction
+): void {
+  if (process.env.SKIP_MC_AUTH === 'true') {
+    next();
+    return;
+  }
+  const sessionRequest: Request & {
+    session?: { userPermissions?: string[] };
+  } = request;
+  if (!sessionRequest.session?.userPermissions?.includes('canManageDabusJobs')) {
+    next(new CustomError(403, 'Dabus Jobs manage permission is required'));
+    return;
+  }
+  next();
+}

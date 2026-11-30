@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Request, Response } from 'express';
-import type { OrderUpdateAction } from '@commercetools/platform-sdk';
+import type { Order, OrderUpdateAction } from '@commercetools/platform-sdk';
 import type { ByProjectKeyRequestBuilder } from '@commercetools/platform-sdk/dist/declarations/src/generated/client/by-project-key-request-builder';
 import { createApiRoot } from '../clients/commercetools';
 import CustomError from '../errors/custom.error';
@@ -46,7 +46,7 @@ function parsePayload(body: unknown): WebhookPayload {
     const { order_number: orderNumber, status } = body as Record<string, unknown>;
     if (
       typeof orderNumber === 'string' &&
-      orderNumber.length > 0 &&
+      orderNumber.trim().length > 0 &&
       typeof status === 'string' &&
       KNOWN_STATUSES.includes(status)
     ) {
@@ -62,7 +62,7 @@ function parsePayload(body: unknown): WebhookPayload {
 async function applyStatus(
   apiRoot: ByProjectKeyRequestBuilder,
   { order_number: orderNumber, status }: WebhookPayload
-): Promise<'updated' | 'unchanged' | 'not-found'> {
+): Promise<{ outcome: 'updated' | 'unchanged' | 'not-found'; order: Order | null }> {
   const targetState = ORDER_STATE_BY_STATUS[status];
 
   for (let attempt = 1; ; attempt++) {
@@ -74,12 +74,16 @@ async function applyStatus(
         .get()
         .execute());
     } catch (error) {
-      if ((error as { statusCode?: number }).statusCode === 404) return 'not-found';
+      if ((error as { statusCode?: number }).statusCode === 404) {
+        return { outcome: 'not-found', order: null };
+      }
       throw error;
     }
 
     // Writing nothing keeps lastUpdatedBy from suppressing the next commercetools change.
-    if (!targetState || order.orderState === targetState) return 'unchanged';
+    if (!targetState || order.orderState === targetState) {
+      return { outcome: 'unchanged', order };
+    }
 
     const fields = { lastUpdatedBy: 'dabus', dabusSyncStatus: 'SYNCED' };
     const actions: OrderUpdateAction[] = [
@@ -99,12 +103,12 @@ async function applyStatus(
           ]),
     ];
     try {
-      await apiRoot
+      const { body: updatedOrder } = await apiRoot
         .orders()
         .withOrderNumber({ orderNumber })
         .post({ body: { version: order.version, actions } })
         .execute();
-      return 'updated';
+      return { outcome: 'updated', order: updatedOrder };
     } catch (error) {
       if ((error as { statusCode?: number }).statusCode !== 409 || attempt >= 3) {
         throw error;
@@ -124,11 +128,45 @@ export const post = async (request: Request, response: Response) => {
   }
 
   const payload = parsePayload(request.body);
-  const outcome = await applyStatus(createApiRoot(), payload);
+  const { outcome } = await applyStatus(createApiRoot(), payload);
   logger.info(`Dabus webhook for order ${payload.order_number}: ${outcome}`);
 
   if (outcome === 'not-found') {
     throw new CustomError(404, 'Order not found');
   }
   response.status(204).send();
+};
+
+/** POST /service/api/dabus/simulate-webhook */
+export const simulate = async (request: Request, response: Response) => {
+  let payload: WebhookPayload;
+  try {
+    payload = parsePayload(request.body);
+  } catch (error) {
+    if (!(error instanceof CustomError)) throw error;
+    response.status(400).json({
+      status: 400,
+      orderNumber: null,
+      outcome: 'invalid',
+      message: error.message,
+      updatedOrder: null,
+    });
+    return;
+  }
+
+  const { outcome, order } = await applyStatus(createApiRoot(), payload);
+  logger.info(`Simulated Dabus webhook for order ${payload.order_number}: ${outcome}`);
+  const status = outcome === 'not-found' ? 404 : 200;
+  response.status(status).json({
+    status,
+    orderNumber: payload.order_number,
+    outcome,
+    message:
+      outcome === 'not-found'
+        ? 'Order not found'
+        : outcome === 'unchanged'
+        ? 'No order update was needed or the status has no mapped order state.'
+        : 'Order updated',
+    updatedOrder: order,
+  });
 };
