@@ -32,7 +32,9 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
       });
     });
     jest.mocked(createSessionAuthVerifier).mockReturnValue(verify);
-    get.mockReturnValue({ execute: jest.fn().mockResolvedValue({ body: order }) });
+    get.mockReturnValue({
+      execute: jest.fn().mockResolvedValue({ body: order }),
+    });
     post.mockReturnValue({
       execute: jest.fn().mockResolvedValue({
         body: { ...order, version: 2, orderState: 'Confirmed' },
@@ -51,7 +53,11 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
   it('updates the order through the webhook logic and returns the updated order', async () => {
     const response = await request(app)
       .post('/service/api/dabus/simulate-webhook')
-      .send({ order_number: 'o1', status: 'processing', tracking_number: 'track' });
+      .send({
+        order_number: 'o1',
+        status: 'processing',
+        tracking_number: 'track',
+      });
 
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({
@@ -60,6 +66,7 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
       outcome: 'updated',
       updatedOrder: { orderState: 'Confirmed' },
     });
+
     expect(post).toHaveBeenCalledWith({
       body: {
         version: 1,
@@ -73,6 +80,27 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
         ],
       },
     });
+  });
+
+  it('accepts the new order simulation contract', async () => {
+    const response = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({
+        endpoint: 'Order',
+        command: 'Status',
+        identifier: 'o1',
+        body: { order_number: 'o1', status: 'processing' },
+        queryParams: {},
+      });
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      status: 200,
+      endpoint: 'Order',
+      identifier: 'o1',
+      outcome: 'updated',
+      updatedEntity: { orderState: 'Confirmed' },
+    });
+    expect(post).toHaveBeenCalledTimes(1);
   });
 
   it('reports an unmapped status without updating the order', async () => {
@@ -90,7 +118,9 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
       .send({ order_number: ' ', status: 'processing' });
     expect(invalid.status).toBe(400);
     expect(invalid.body.outcome).toBe('invalid');
-    get.mockReturnValue({ execute: jest.fn().mockRejectedValue({ statusCode: 404 }) });
+    get.mockReturnValue({
+      execute: jest.fn().mockRejectedValue({ statusCode: 404 }),
+    });
     const missing = await request(app)
       .post('/service/api/dabus/simulate-webhook')
       .send({ order_number: 'missing', status: 'pending' });
@@ -99,14 +129,31 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
   });
 
   it('denies view-only and invalid sessions before touching orders', async () => {
-    verify.mockImplementationOnce(async (req: object) => {
-      Object.assign(req, {
-        session: { projectKey: 'mockedProjectKey', userPermissions: ['canViewDabusJobs'] },
-      });
-    }).mockRejectedValueOnce(new Error('Invalid token'));
+    verify
+      .mockImplementationOnce(async (req: object) => {
+        Object.assign(req, {
+          session: {
+            projectKey: 'mockedProjectKey',
+            userPermissions: ['canViewDabusJobs'],
+          },
+        });
+      })
+      .mockRejectedValueOnce(new Error('Invalid token'));
     const body = { order_number: 'o1', status: 'processing' };
-    expect((await request(app).post('/service/api/dabus/simulate-webhook').send(body)).status).toBe(403);
-    expect((await request(app).post('/service/api/dabus/simulate-webhook').send(body)).status).toBe(401);
+    expect(
+      (
+        await request(app)
+          .post('/service/api/dabus/simulate-webhook')
+          .send(body)
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await request(app)
+          .post('/service/api/dabus/simulate-webhook')
+          .send(body)
+      ).status
+    ).toBe(401);
     expect(createApiRoot).not.toHaveBeenCalled();
   });
 });

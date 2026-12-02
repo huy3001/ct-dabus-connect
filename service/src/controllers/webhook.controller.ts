@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import type { Order, OrderUpdateAction } from '@commercetools/platform-sdk';
 import type { ByProjectKeyRequestBuilder } from '@commercetools/platform-sdk/dist/declarations/src/generated/client/by-project-key-request-builder';
 import { createApiRoot } from '../clients/commercetools';
+import { getDabusClient } from '../clients/dabus';
 import CustomError from '../errors/custom.error';
 import { logger } from '../utils/logger.utils';
 
@@ -10,7 +11,10 @@ export const CUSTOM_TYPE_KEY = 'dabus-order-sync-metadata';
 export const WEBHOOK_SECRET_HEADER = 'x-dabus-webhook-secret';
 
 // Dabus statuses without an entry have no commercetools order state equivalent.
-const ORDER_STATE_BY_STATUS: Record<string, 'Open' | 'Confirmed' | 'Complete' | 'Cancelled'> = {
+const ORDER_STATE_BY_STATUS: Record<
+  string,
+  'Open' | 'Confirmed' | 'Complete' | 'Cancelled'
+> = {
   pending: 'Open',
   processing: 'Confirmed',
   complete: 'Complete',
@@ -33,7 +37,10 @@ function digest(value: string): Buffer {
 }
 
 export function isAuthorized(header: unknown, secret: string): boolean {
-  return typeof header === 'string' && timingSafeEqual(digest(header), digest(secret));
+  return (
+    typeof header === 'string' &&
+    timingSafeEqual(digest(header), digest(secret))
+  );
 }
 
 interface WebhookPayload {
@@ -43,7 +50,10 @@ interface WebhookPayload {
 
 function parsePayload(body: unknown): WebhookPayload {
   if (typeof body === 'object' && body !== null) {
-    const { order_number: orderNumber, status } = body as Record<string, unknown>;
+    const { order_number: orderNumber, status } = body as Record<
+      string,
+      unknown
+    >;
     if (
       typeof orderNumber === 'string' &&
       orderNumber.trim().length > 0 &&
@@ -62,7 +72,10 @@ function parsePayload(body: unknown): WebhookPayload {
 async function applyStatus(
   apiRoot: ByProjectKeyRequestBuilder,
   { order_number: orderNumber, status }: WebhookPayload
-): Promise<{ outcome: 'updated' | 'unchanged' | 'not-found'; order: Order | null }> {
+): Promise<{
+  outcome: 'updated' | 'unchanged' | 'not-found';
+  order: Order | null;
+}> {
   const targetState = ORDER_STATE_BY_STATUS[status];
 
   for (let attempt = 1; ; attempt++) {
@@ -110,7 +123,10 @@ async function applyStatus(
         .execute();
       return { outcome: 'updated', order: updatedOrder };
     } catch (error) {
-      if ((error as { statusCode?: number }).statusCode !== 409 || attempt >= 3) {
+      if (
+        (error as { statusCode?: number }).statusCode !== 409 ||
+        attempt >= 3
+      ) {
         throw error;
       }
     }
@@ -139,6 +155,95 @@ export const post = async (request: Request, response: Response) => {
 
 /** POST /service/api/dabus/simulate-webhook */
 export const simulate = async (request: Request, response: Response) => {
+  const raw: unknown = request.body;
+  if (typeof raw === 'object' && raw !== null && 'endpoint' in raw) {
+    const input = raw as Record<string, unknown>;
+    const endpoints = ['Order', 'Category', 'Company', 'Customer', 'Product'];
+    const commands = ['Status', 'Name', 'Email', 'SKU'];
+    if (
+      typeof input.endpoint !== 'string' ||
+      !endpoints.includes(input.endpoint) ||
+      typeof input.command !== 'string' ||
+      !commands.includes(input.command) ||
+      typeof input.identifier !== 'string' ||
+      !input.identifier.trim() ||
+      typeof input.body !== 'object' ||
+      input.body === null ||
+      Array.isArray(input.body) ||
+      (input.queryParams !== undefined &&
+        (typeof input.queryParams !== 'object' ||
+          input.queryParams === null ||
+          Array.isArray(input.queryParams) ||
+          Object.values(input.queryParams).some(
+            (value) => typeof value !== 'string'
+          )))
+    ) {
+      throw new CustomError(400, 'Invalid simulation request');
+    }
+    const identifier = input.identifier;
+    if (
+      identifier
+        .split(/[\\/]/)
+        .some((segment) => segment === '.' || segment === '..')
+    ) {
+      throw new CustomError(400, 'Invalid identifier');
+    }
+    const body = input.body as Record<string, unknown>;
+    const query = (input.queryParams ?? {}) as Record<string, string>;
+    if (input.endpoint === 'Order') {
+      if (Object.keys(query).length)
+        throw new CustomError(
+          400,
+          'Order webhooks do not support query parameters'
+        );
+      if (body.order_number !== identifier)
+        throw new CustomError(400, 'Order number must match the identifier');
+      const payload = parsePayload(body);
+      const { outcome, order } = await applyStatus(createApiRoot(), payload);
+      logger.info(
+        `Simulated Dabus webhook for order ${payload.order_number}: ${outcome}`
+      );
+      const status = outcome === 'not-found' ? 404 : 200;
+      response
+        .status(status)
+        .json({
+          status,
+          endpoint: 'Order',
+          identifier,
+          outcome,
+          updatedEntity: order,
+        });
+      return;
+    }
+    const endpoint = input.endpoint as
+      'Category' | 'Company' | 'Customer' | 'Product';
+    const required: Record<typeof endpoint, string[]> = {
+      Category: ['code'],
+      Company: ['name'],
+      Customer: ['email', 'first_name', 'last_name'],
+      Product: ['sku', 'name'],
+    };
+    if (
+      required[endpoint].some(
+        (field) =>
+          typeof body[field] !== 'string' || !(body[field] as string).trim()
+      ) ||
+      (endpoint === 'Product' &&
+        (typeof body.price !== 'number' || !Number.isFinite(body.price)))
+    ) {
+      throw new CustomError(400, `Invalid ${endpoint} body`);
+    }
+    const result = await getDabusClient().updateEntity(
+      endpoint,
+      identifier,
+      body,
+      query
+    );
+    response
+      .status(result.status)
+      .json({ status: result.status, response: result.body });
+    return;
+  }
   let payload: WebhookPayload;
   try {
     payload = parsePayload(request.body);
@@ -155,7 +260,9 @@ export const simulate = async (request: Request, response: Response) => {
   }
 
   const { outcome, order } = await applyStatus(createApiRoot(), payload);
-  logger.info(`Simulated Dabus webhook for order ${payload.order_number}: ${outcome}`);
+  logger.info(
+    `Simulated Dabus webhook for order ${payload.order_number}: ${outcome}`
+  );
   const status = outcome === 'not-found' ? 404 : 200;
   response.status(status).json({
     status,
@@ -165,8 +272,8 @@ export const simulate = async (request: Request, response: Response) => {
       outcome === 'not-found'
         ? 'Order not found'
         : outcome === 'unchanged'
-        ? 'No order update was needed or the status has no mapped order state.'
-        : 'Order updated',
+          ? 'No order update was needed or the status has no mapped order state.'
+          : 'Order updated',
     updatedOrder: order,
   });
 };

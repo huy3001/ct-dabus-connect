@@ -1,5 +1,9 @@
 import {
   Configuration,
+  CategoryRepositoryV1ApiFp,
+  CompanyRepositoryV1ApiFp,
+  CustomerRepositoryV1ApiFp,
+  ProductRepositoryV1ApiFp,
   InventorySourceItem,
   InventorySourceItemRepositoryV1Api,
   Order,
@@ -65,7 +69,9 @@ function readDabusSettings(
   return {
     baseUrl: validateUrl(env.DABUS_BASE_URL, 'DABUS_BASE_URL'),
     authUrl:
-      authUrl === 'local-bypass' ? authUrl : validateUrl(authUrl, 'DABUS_AUTH_URL'),
+      authUrl === 'local-bypass'
+        ? authUrl
+        : validateUrl(authUrl, 'DABUS_AUTH_URL'),
     clientId,
     clientSecret,
     scope: env.DABUS_SCOPE?.trim() || undefined,
@@ -107,7 +113,10 @@ function convertKeys(
 }
 
 class DabusApiError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(
+    message: string,
+    readonly status?: number
+  ) {
     super(message);
     this.name = 'DabusApiError';
   }
@@ -148,7 +157,7 @@ export class DabusJobsClient {
     );
   }
 
-  private createFetch(): typeof fetch {
+  private createFetch(convertResponse = true): typeof fetch {
     return async (input, init) => {
       const token = await this.accessToken();
       const body =
@@ -170,7 +179,7 @@ export class DabusJobsClient {
       } catch (error) {
         throw new DabusApiError(`Dabus request failed: ${String(error)}`);
       }
-      if (!response.ok) return response;
+      if (!response.ok || !convertResponse) return response;
       const text = await response.text();
       const converted = text
         ? JSON.stringify(convertKeys(JSON.parse(text), toCamelCase))
@@ -244,53 +253,152 @@ export class DabusJobsClient {
   }
 
   async searchProducts(): Promise<Product[]> {
-    return this.call(async () =>
-      (await this.productsApi.productRepositoryV1Search(
-        undefined,
-        undefined,
-        1,
-        10
-      )).products
+    return this.call(
+      async () =>
+        (
+          await this.productsApi.productRepositoryV1Search(
+            undefined,
+            undefined,
+            1,
+            10
+          )
+        ).products
     );
   }
 
   async searchInventoryItems(): Promise<InventorySourceItem[]> {
-    return this.call(async () =>
-      (
-        await this.inventoryApi.inventorySourceItemRepositoryV1Search(
-          undefined,
-          undefined,
-          1,
-          10
-        )
-      ).inventorySourceItems
+    return this.call(
+      async () =>
+        (
+          await this.inventoryApi.inventorySourceItemRepositoryV1Search(
+            undefined,
+            undefined,
+            1,
+            10
+          )
+        ).inventorySourceItems
     );
   }
 
   async searchOrders(): Promise<Order[]> {
-    return this.call(async () =>
-      (
-        await this.ordersApi.orderRepositoryV1Search(
-          undefined,
-          undefined,
-          1,
-          10
-        )
-      ).orders
+    return this.call(
+      async () =>
+        (
+          await this.ordersApi.orderRepositoryV1Search(
+            undefined,
+            undefined,
+            1,
+            10
+          )
+        ).orders
     );
   }
 
   async searchShipments(): Promise<Shipment[]> {
-    return this.call(async () =>
-      (
-        await this.shipmentsApi.shipmentRepositoryV1Search(
-          undefined,
-          undefined,
-          1,
-          10
-        )
-      ).shipments
+    return this.call(
+      async () =>
+        (
+          await this.shipmentsApi.shipmentRepositoryV1Search(
+            undefined,
+            undefined,
+            1,
+            10
+          )
+        ).shipments
     );
+  }
+
+  async updateEntity(
+    endpoint: 'Category' | 'Company' | 'Customer' | 'Product',
+    identifier: string,
+    body: Record<string, unknown>,
+    query: Record<string, string>
+  ): Promise<{ status: number; body: unknown }> {
+    const configuration = new Configuration({
+      basePath: this.settings.baseUrl,
+    });
+    const options = { query };
+    const stringField = (field: string): string => {
+      const value = body[field];
+      if (typeof value !== 'string' || !value.trim()) {
+        throw new Error(`Missing or invalid ${field}`);
+      }
+      return value;
+    };
+    let status = 0;
+    const authenticatedFetch = this.createFetch(false);
+    const captureFetch: typeof fetch = async (input, init) => {
+      const result = await authenticatedFetch(input, init);
+      status = result.status;
+      return result;
+    };
+    try {
+      let result: unknown;
+      switch (endpoint) {
+        case 'Category':
+          result = await CategoryRepositoryV1ApiFp(
+            configuration
+          ).categoryRepositoryV1Update(
+            { ...body, code: stringField('code') },
+            identifier,
+            options
+          )(captureFetch, this.settings.baseUrl);
+          break;
+        case 'Company':
+          result = await CompanyRepositoryV1ApiFp(
+            configuration
+          ).companyRepositoryV1Update(
+            { ...body, name: stringField('name') },
+            identifier,
+            options
+          )(captureFetch, this.settings.baseUrl);
+          break;
+        case 'Customer':
+          result = await CustomerRepositoryV1ApiFp(
+            configuration
+          ).customerRepositoryV1Update(
+            {
+              ...body,
+              email: stringField('email'),
+              firstName: stringField('first_name'),
+              lastName: stringField('last_name'),
+            },
+            identifier,
+            options
+          )(captureFetch, this.settings.baseUrl);
+          break;
+        case 'Product':
+          if (typeof body.price !== 'number' || !Number.isFinite(body.price)) {
+            throw new Error('Missing or invalid price');
+          }
+          result = await ProductRepositoryV1ApiFp(
+            configuration
+          ).productRepositoryV1Update(
+            {
+              ...body,
+              sku: stringField('sku'),
+              name: stringField('name'),
+              price: body.price,
+            },
+            identifier,
+            options
+          )(captureFetch, this.settings.baseUrl);
+          break;
+      }
+      return { status, body: result };
+    } catch (error) {
+      if (error instanceof Response) {
+        const text = await error.text();
+        let responseBody: unknown = text;
+        try {
+          responseBody = JSON.parse(text);
+        } catch {
+          // Non-JSON upstream responses are displayed as text.
+        }
+        return { status: error.status, body: responseBody };
+      }
+      throw error;
+    }
   }
 }
 
