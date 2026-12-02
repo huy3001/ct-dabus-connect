@@ -51,10 +51,5 @@
     "isomorphic-fetch": "^3.0.0",
     "listr2": "^6.6.1",
     "validator": "^13.11.0"
-  },
-  "overrides": {
-    "nodemon": {
-      "minimatch": "11.0.1"
-    }
   }
 }
