@@ -64,6 +64,24 @@ describe('Dabus generated update client', () => {
     ).toEqual({ status: 404, body: { message: 'Missing' } });
   });
 
+  it('handles a successful empty 204 response', async () => {
+    const fetcher = jest
+      .fn()
+      .mockResolvedValue(new Response(null, { status: 204 }));
+    const client = new DabusJobsClient(
+      {
+        baseUrl: 'https://dabus.example',
+        authUrl: 'local-bypass',
+        clientId: 'id',
+        clientSecret: 'secret',
+      },
+      fetcher
+    );
+    expect(
+      await client.updateEntity('Company', 'name', { name: 'name' }, {})
+    ).toEqual({ status: 204, body: {} });
+  });
+
   it('authenticates updates using the configured bearer token', async () => {
     const fetcher = jest
       .fn()

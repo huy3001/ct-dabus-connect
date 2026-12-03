@@ -18,12 +18,13 @@ Stateless two-way order sync, as specified in [AGENTS.md](./AGENTS.md).
 - **Jobs endpoint**: `GET /service/api/dabus/jobs` requires a verified Merchant Center session for the configured project with `canViewDabusJobs` or `canManageDabusJobs` in its forwarded permission claims. Grant those permissions only to appropriate teams. `SKIP_MC_AUTH=true` bypasses authentication and authorization for local testing only.
 - **Webhook Playground endpoint**: `POST /service/api/dabus/simulate-webhook` requires a verified Merchant Center session with `canManageDabusJobs`. It performs real updates: Order uses the existing inbound commercetools order handler; Category, Company, Customer and Product use authenticated Dabus PUT operations. The Manage permission grants access to all these operations. The same order status mapping applies, and tracking numbers are not applied. Order simulations reject query parameters; other endpoints forward them to Dabus. The webhook secret is not required by or exposed to the Custom Application.
 
-  The request is `{ endpoint, command, identifier, body, queryParams }`; `command`
+  The request is `{ method, endpoint, command, identifier, body, queryParams }`; `method`
+  describes the target operation, while the proxy request is always POST. `command`
   labels the changed field for the UI and does not change the selected operation.
-  Order responses contain `status`, `endpoint`, `identifier`, `outcome`, and
-  `updatedEntity`. Other endpoints preserve the Dabus HTTP status and wrap its
-  JSON as `{ status, response }`, so the Merchant Center SDK can display both
-  the status and the upstream body.
+  Responses include `status`, `endpoint`, `identifier`, `outcome`, `message`,
+  and `updatedEntity`; Dabus errors preserve the upstream status and response.
+  A network failure returns 502. A Dabus 204 is returned as HTTP 200 with
+  `status: 204` in the JSON so the proxy can deliver the response body.
 
 Set `MC_APP_URL` to the public service origin (for example,
 `https://service.example.com`), not the `/service` endpoint URL. The verifier

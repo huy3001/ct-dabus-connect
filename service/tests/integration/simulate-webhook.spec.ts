@@ -89,7 +89,7 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
         endpoint: 'Order',
         command: 'Status',
         identifier: 'o1',
-        body: { order_number: 'o1', status: 'processing' },
+        body: { status: 'processing' },
         queryParams: {},
       });
     expect(response.status).toBe(200);
@@ -98,9 +98,30 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
       endpoint: 'Order',
       identifier: 'o1',
       outcome: 'updated',
+      message: 'Order updated',
       updatedEntity: { orderState: 'Confirmed' },
     });
     expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns structured errors for invalid nested orders', async () => {
+    const response = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({
+        endpoint: 'Order',
+        command: 'Status',
+        identifier: 'o1',
+        body: { status: 'invalid' },
+        queryParams: {},
+      });
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({
+      status: 400,
+      endpoint: 'Order',
+      identifier: 'o1',
+      outcome: 'failed',
+      updatedEntity: null,
+    });
   });
 
   it('reports an unmapped status without updating the order', async () => {

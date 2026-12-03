@@ -112,7 +112,7 @@ function convertKeys(
   return value;
 }
 
-class DabusApiError extends Error {
+export class DabusApiError extends Error {
   constructor(
     message: string,
     readonly status?: number
@@ -330,6 +330,9 @@ export class DabusJobsClient {
     const captureFetch: typeof fetch = async (input, init) => {
       const result = await authenticatedFetch(input, init);
       status = result.status;
+      if (result.status === 204) {
+        return new Response('{}', { status: 200 });
+      }
       return result;
     };
     try {
