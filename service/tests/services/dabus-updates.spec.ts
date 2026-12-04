@@ -110,4 +110,71 @@ describe('Dabus generated update client', () => {
       })
     );
   });
+
+  it.each([
+    [
+      'Order',
+      {
+        order_number: 'ORDER-1',
+        order_origin: 'commercetools',
+        status: 'processing',
+        currency: 'USD',
+        total: 100,
+        contact_email: 'customer@example.com',
+        customer: {
+          identifier: 'cust-1',
+          email: 'customer@example.com',
+          first_name: 'Jane',
+          last_name: 'Doe',
+        },
+      },
+      '/order',
+    ],
+    [
+      'Company',
+      { name: 'Acme', email: 'contact@acme.com', country: 'US' },
+      '/company',
+    ],
+    [
+      'Customer',
+      {
+        identifier: 'cust-1',
+        email: 'jane@example.com',
+        first_name: 'Jane',
+        last_name: 'Doe',
+      },
+      '/customer',
+    ],
+    [
+      'Product',
+      { sku: 'SKU-1', name: 'Sample', price: 99.95 },
+      '/product',
+    ],
+  ] as const)(
+    'uses the generated %s create operation',
+    async (endpoint, body, path) => {
+      const fetcher = jest
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ id: 'created' }), { status: 201 })
+        );
+      const client = new DabusJobsClient(
+        {
+          baseUrl: 'https://dabus.example',
+          authUrl: 'local-bypass',
+          clientId: 'id',
+          clientSecret: 'secret',
+        },
+        fetcher
+      );
+      const result = await client.createEntity(endpoint, body, {});
+      expect(result).toEqual({ status: 201, body: { id: 'created' } });
+      expect(fetcher).toHaveBeenCalledWith(
+        `https://dabus.example${path}`,
+        expect.objectContaining({ method: 'POST' })
+      );
+      const requestBody = fetcher.mock.calls[0][1]?.body;
+      expect(JSON.parse(requestBody as string)).toEqual(body);
+    }
+  );
 });

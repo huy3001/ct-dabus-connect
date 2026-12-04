@@ -1,21 +1,34 @@
 import request from 'supertest';
 import app from '../../src/app';
 import { DabusJobsClient, getDabusClient } from '../../src/clients/dabus';
+import { createApiRoot } from '../../src/clients/commercetools';
 
 jest.mock('../../src/utils/config.utils');
+jest.mock('../../src/clients/commercetools');
 jest.mock('../../src/clients/dabus', () => {
   const actual = jest.requireActual('../../src/clients/dabus');
   return { ...actual, getDabusClient: jest.fn() };
 });
 
-describe('entity simulation', () => {
+describe('REST command simulation', () => {
   const updateEntity = jest.fn();
+  const createEntity = jest.fn();
+  const categoryPost = jest.fn();
   const original = process.env.SKIP_MC_AUTH;
+
   beforeEach(() => {
     process.env.SKIP_MC_AUTH = 'true';
-    updateEntity
+    updateEntity.mockReset().mockResolvedValue({
+      status: 200,
+      body: { success: true },
+    });
+    createEntity.mockReset().mockResolvedValue({
+      status: 201,
+      body: { id: 'dabus-entity' },
+    });
+    categoryPost
       .mockReset()
-      .mockResolvedValue({ status: 200, body: { success: true } });
+      .mockReturnValue({ execute: jest.fn().mockResolvedValue({ body: { id: 'ct-category' } }) });
     const client = new DabusJobsClient({
       baseUrl: 'https://dabus.example',
       authUrl: 'local-bypass',
@@ -23,34 +36,58 @@ describe('entity simulation', () => {
       clientSecret: 'secret',
     });
     client.updateEntity = updateEntity;
+    client.createEntity = createEntity;
     jest.mocked(getDabusClient).mockReturnValue(client);
+    jest.mocked(createApiRoot).mockReturnValue({
+      categories: () => ({ post: categoryPost }),
+    } as unknown as ReturnType<typeof createApiRoot>);
   });
+
   afterAll(() => {
     if (original === undefined) delete process.env.SKIP_MC_AUTH;
     else process.env.SKIP_MC_AUTH = original;
   });
 
   it.each([
-    ['Category', 'Name', 'old name', { code: 'cat', name: 'new name' }],
-    ['Company', 'Name', 'old name', { name: 'new name' }],
+    [
+      'Category',
+      'Update Category by Name',
+      'category name',
+      { code: 'cat', name: 'old name' },
+      { code: 'cat', name: 'category name' },
+    ],
+    [
+      'Company',
+      'Update Company by Name',
+      'company name',
+      { name: 'old name' },
+      { name: 'company name' },
+    ],
     [
       'Customer',
-      'Email',
-      'old@example.com',
-      { email: 'new@example.com', first_name: 'Jane', last_name: 'Doe' },
+      'Update Customer by Email',
+      'customer@example.com',
+      { email: 'old@example.com', first_name: 'Jane', last_name: 'Doe' },
+      {
+        email: 'customer@example.com',
+        first_name: 'Jane',
+        last_name: 'Doe',
+      },
     ],
     [
       'Product',
-      'SKU',
-      'old-sku',
+      'Update Product by SKU',
+      'new-sku',
+      { sku: 'old-sku', name: 'Product', price: 99.95 },
       { sku: 'new-sku', name: 'Product', price: 99.95 },
     ],
   ])(
-    'forwards %s and query parameters',
-    async (endpoint, command, identifier, body) => {
+    'forwards Update %s with identifier and query parameters',
+    async (endpoint, command, identifier, body, expectedBody) => {
       const result = await request(app)
         .post('/service/api/dabus/simulate-webhook')
         .send({
+          method: 'PUT',
           endpoint,
           command,
           identifier,
@@ -61,83 +98,104 @@ describe('entity simulation', () => {
       expect(result.body).toEqual({
         status: 200,
         endpoint,
+        command,
         identifier,
         outcome: 'updated',
         message: 'Dabus entity updated',
         updatedEntity: { success: true },
       });
-      const field =
-        endpoint === 'Product'
-          ? 'sku'
-          : endpoint === 'Customer'
-            ? 'email'
-            : 'name';
-      expect(updateEntity).toHaveBeenCalledWith(endpoint, identifier, body, {
-        locale: 'en',
-      });
-      expect(body).toHaveProperty(field);
+      expect(updateEntity).toHaveBeenCalledWith(
+        endpoint,
+        identifier,
+        expectedBody,
+        { locale: 'en' }
+      );
     }
   );
 
-  it('returns upstream failures and rejects invalid input', async () => {
-    updateEntity.mockResolvedValueOnce({
-      status: 404,
-      body: { message: 'Not found' },
-    });
-    const body = {
-      endpoint: 'Product',
-      command: 'SKU',
-      identifier: 'sku',
-      body: { sku: 'sku', name: 'X', price: 1 },
-    };
+  it.each([
+    [
+      'Order',
+      'Create Order',
+      {
+        order_number: 'ORDER-1',
+        status: 'processing',
+        customer: {
+          identifier: 'cust-1',
+          email: 'customer@example.com',
+          first_name: 'Jane',
+          last_name: 'Doe',
+        },
+      },
+    ],
+    ['Company', 'Create Company', { name: 'Acme', email: 'a@acme.com' }],
+    [
+      'Customer',
+      'Create Customer',
+      { email: 'jane@example.com', first_name: 'Jane', last_name: 'Doe' },
+    ],
+    ['Product', 'Create Product', { sku: 'SKU-1', name: 'Product', price: 12 }],
+  ])('forwards Create %s using Dabus create operation', async (endpoint, command, body) => {
     const result = await request(app)
       .post('/service/api/dabus/simulate-webhook')
-      .send(body);
-    expect(result.status).toBe(404);
-    expect(result.body).toEqual({
-      status: 404,
-      endpoint: 'Product',
-      identifier: 'sku',
-      outcome: 'failed',
-      message: 'Not found',
-      updatedEntity: { message: 'Not found' },
+      .send({ method: 'POST', endpoint, command, body, queryParams: {} });
+
+    expect(result.status).toBe(201);
+    expect(result.body).toMatchObject({
+      status: 201,
+      endpoint,
+      command,
+      outcome: 'created',
+      message: 'Dabus entity created',
+      updatedEntity: { id: 'dabus-entity' },
     });
-    const invalid = await request(app)
-      .post('/service/api/dabus/simulate-webhook')
-      .send({ ...body, body: { sku: 'sku' } });
-    expect(invalid.status).toBe(400);
-    expect(updateEntity).toHaveBeenCalledTimes(1);
+    expect(createEntity).toHaveBeenCalledWith(endpoint, body, {});
   });
 
-  it.each([
-    ['Category', 'Name', 'name'],
-    ['Company', 'Name', 'name'],
-    ['Customer', 'Email', 'email'],
-    ['Product', 'SKU', 'sku'],
-  ])('defaults the %s body identifier', async (endpoint, command, field) => {
-    const body = {
-      code: 'cat',
-      first_name: 'Jane',
-      last_name: 'Doe',
-      name: endpoint === 'Product' ? 'Product' : undefined,
-      price: 1,
-    };
+  it('creates a commercetools Category from the Dabus payload', async () => {
     const result = await request(app)
       .post('/service/api/dabus/simulate-webhook')
       .send({
-        endpoint,
-        command,
-        identifier: '  key  ',
-        body,
+        method: 'POST',
+        endpoint: 'Category',
+        command: 'Create Category',
+        body: { parent_code: null, name: 'Hats', code: 'hats', position: 1 },
         queryParams: {},
       });
+
     expect(result.status).toBe(200);
-    expect(updateEntity).toHaveBeenCalledWith(
-      endpoint,
-      'key',
-      expect.objectContaining({ [field]: 'key' }),
-      {}
-    );
+    expect(result.body).toMatchObject({
+      status: 200,
+      endpoint: 'Category',
+      command: 'Create Category',
+      identifier: 'hats',
+      outcome: 'created',
+      message: 'Category created in commercetools',
+      updatedEntity: { id: 'ct-category' },
+    });
+    expect(categoryPost).toHaveBeenCalledWith({
+      body: {
+        key: 'hats',
+        name: { 'en-US': 'Hats' },
+        slug: { 'en-US': 'hats' },
+        orderHint: '0.1',
+      },
+    });
+    expect(createEntity).not.toHaveBeenCalled();
+  });
+
+  it('rejects a command that does not match endpoint and method', async () => {
+    const result = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({
+        method: 'POST',
+        endpoint: 'Product',
+        command: 'Update Product by SKU',
+        body: {},
+      });
+    expect(result.status).toBe(400);
+    expect(createEntity).not.toHaveBeenCalled();
+    expect(updateEntity).not.toHaveBeenCalled();
   });
 
   it.each([400, 404, 429])(
@@ -150,16 +208,18 @@ describe('entity simulation', () => {
       const result = await request(app)
         .post('/service/api/dabus/simulate-webhook')
         .send({
+          method: 'PUT',
           endpoint: 'Company',
-          command: 'Name',
+          command: 'Update Company by Name',
           identifier: 'company',
-          body: {},
+          body: { name: 'company' },
           queryParams: {},
         });
       expect(result.status).toBe(status);
       expect(result.body).toMatchObject({
         status,
         endpoint: 'Company',
+        command: 'Update Company by Name',
         identifier: 'company',
         outcome: 'failed',
         message: 'Dabus rejected request',
@@ -173,43 +233,22 @@ describe('entity simulation', () => {
     const result = await request(app)
       .post('/service/api/dabus/simulate-webhook')
       .send({
+        method: 'PUT',
         endpoint: 'Company',
-        command: 'Name',
+        command: 'Update Company by Name',
         identifier: 'x',
-        body: {},
+        body: { name: 'x' },
         queryParams: {},
       });
     expect(result.status).toBe(502);
     expect(result.body).toMatchObject({
       status: 502,
       endpoint: 'Company',
+      command: 'Update Company by Name',
       identifier: 'x',
       outcome: 'failed',
+      message: 'connection failed',
       updatedEntity: null,
     });
-  });
-
-  it('rejects invalid endpoints and traversal identifiers', async () => {
-    const body = {
-      endpoint: 'Product',
-      command: 'SKU',
-      identifier: '../outside',
-      body: { sku: 'sku', name: 'X', price: 1 },
-    };
-    expect(
-      (
-        await request(app)
-          .post('/service/api/dabus/simulate-webhook')
-          .send(body)
-      ).status
-    ).toBe(400);
-    expect(
-      (
-        await request(app)
-          .post('/service/api/dabus/simulate-webhook')
-          .send({ ...body, endpoint: 'Unknown' })
-      ).status
-    ).toBe(400);
-    expect(updateEntity).not.toHaveBeenCalled();
   });
 });

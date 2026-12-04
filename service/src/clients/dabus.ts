@@ -3,7 +3,9 @@ import {
   CategoryRepositoryV1ApiFp,
   CompanyRepositoryV1ApiFp,
   CustomerRepositoryV1ApiFp,
+  OrderRepositoryV1ApiFp,
   ProductRepositoryV1ApiFp,
+  Customer as DabusCustomer,
   InventorySourceItem,
   InventorySourceItemRepositoryV1Api,
   Order,
@@ -33,6 +35,65 @@ const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function requiredString(
+  value: unknown,
+  field: string
+): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`Missing or invalid ${field}`);
+  }
+  return value;
+}
+
+function isOrderStatus(value: unknown): value is Order.StatusEnum {
+  return (
+    typeof value === 'string' &&
+    (Object.values(Order.StatusEnum) as string[]).includes(value)
+  );
+}
+
+function mapOrderInput(body: Record<string, unknown>): Order {
+  const customerBody = body.customer;
+  if (!isRecord(customerBody)) {
+    throw new Error('Missing or invalid customer');
+  }
+
+  const customer: DabusCustomer = {
+    email: requiredString(customerBody.email, 'customer.email'),
+    firstName: requiredString(customerBody.first_name, 'customer.first_name'),
+    lastName: requiredString(customerBody.last_name, 'customer.last_name'),
+    ...(typeof customerBody.identifier === 'string'
+      ? { identifier: customerBody.identifier }
+      : {}),
+    ...(typeof customerBody.title === 'string'
+      ? { title: customerBody.title }
+      : {}),
+    ...(typeof customerBody.gender === 'number'
+      ? { gender: customerBody.gender as DabusCustomer.GenderEnum }
+      : {}),
+    ...(typeof customerBody.dob === 'string'
+      ? { dob: customerBody.dob }
+      : {}),
+  };
+  const status = isOrderStatus(body.status) ? body.status : undefined;
+
+  return {
+    orderNumber: requiredString(body.order_number, 'order_number'),
+    customer,
+    ...(typeof body.order_origin === 'string'
+      ? { orderOrigin: body.order_origin }
+      : {}),
+    ...(status ? { status } : {}),
+    ...(typeof body.total === 'number' ? { total: body.total } : {}),
+    ...(typeof body.currency === 'string'
+      ? { currency: body.currency }
+      : {}),
+    ...(typeof body.contact_email === 'string'
+      ? { contactEmail: body.contact_email }
+      : {}),
+  };
 }
 
 function validateUrl(value: string | undefined, name: string): string {
@@ -309,7 +370,7 @@ export class DabusJobsClient {
   }
 
   async updateEntity(
-    endpoint: 'Category' | 'Company' | 'Customer' | 'Product',
+    endpoint: 'Order' | 'Category' | 'Company' | 'Customer' | 'Product',
     identifier: string,
     body: Record<string, unknown>,
     query: Record<string, string>
@@ -325,39 +386,32 @@ export class DabusJobsClient {
       }
       return value;
     };
-    let status = 0;
-    const authenticatedFetch = this.createFetch(false);
-    const captureFetch: typeof fetch = async (input, init) => {
-      const result = await authenticatedFetch(input, init);
-      status = result.status;
-      if (result.status === 204) {
-        return new Response('{}', { status: 200 });
-      }
-      return result;
-    };
-    try {
-      let result: unknown;
+    return this.runWrite(async (fetcher) => {
       switch (endpoint) {
+        case 'Order':
+          return OrderRepositoryV1ApiFp(configuration).orderRepositoryV1Update(
+            mapOrderInput({ ...body, order_number: identifier }),
+            identifier,
+            options
+          )(fetcher, this.settings.baseUrl);
         case 'Category':
-          result = await CategoryRepositoryV1ApiFp(
+          return CategoryRepositoryV1ApiFp(
             configuration
           ).categoryRepositoryV1Update(
             { ...body, code: stringField('code') },
             identifier,
             options
-          )(captureFetch, this.settings.baseUrl);
-          break;
+          )(fetcher, this.settings.baseUrl);
         case 'Company':
-          result = await CompanyRepositoryV1ApiFp(
+          return CompanyRepositoryV1ApiFp(
             configuration
           ).companyRepositoryV1Update(
             { ...body, name: stringField('name') },
             identifier,
             options
-          )(captureFetch, this.settings.baseUrl);
-          break;
+          )(fetcher, this.settings.baseUrl);
         case 'Customer':
-          result = await CustomerRepositoryV1ApiFp(
+          return CustomerRepositoryV1ApiFp(
             configuration
           ).customerRepositoryV1Update(
             {
@@ -368,13 +422,12 @@ export class DabusJobsClient {
             },
             identifier,
             options
-          )(captureFetch, this.settings.baseUrl);
-          break;
+          )(fetcher, this.settings.baseUrl);
         case 'Product':
           if (typeof body.price !== 'number' || !Number.isFinite(body.price)) {
             throw new Error('Missing or invalid price');
           }
-          result = await ProductRepositoryV1ApiFp(
+          return ProductRepositoryV1ApiFp(
             configuration
           ).productRepositoryV1Update(
             {
@@ -385,22 +438,97 @@ export class DabusJobsClient {
             },
             identifier,
             options
-          )(captureFetch, this.settings.baseUrl);
-          break;
+          )(fetcher, this.settings.baseUrl);
       }
-      return { status, body: result };
+    });
+  }
+
+  async createEntity(
+    endpoint: 'Order' | 'Company' | 'Customer' | 'Product',
+    body: Record<string, unknown>,
+    query: Record<string, string>
+  ): Promise<{ status: number; body: unknown }> {
+    const configuration = new Configuration({
+      basePath: this.settings.baseUrl,
+    });
+    const options = { query };
+    const stringField = (field: string): string => {
+      const value = body[field];
+      if (typeof value !== 'string' || !value.trim()) {
+        throw new Error(`Missing or invalid ${field}`);
+      }
+      return value;
+    };
+    return this.runWrite((fetcher) => {
+      switch (endpoint) {
+        case 'Order':
+          return OrderRepositoryV1ApiFp(configuration).orderRepositoryV1Create(
+            mapOrderInput(body),
+            options
+          )(fetcher, this.settings.baseUrl);
+        case 'Company':
+          return CompanyRepositoryV1ApiFp(
+            configuration
+          ).companyRepositoryV1Create(
+            { ...body, name: stringField('name') },
+            options
+          )(fetcher, this.settings.baseUrl);
+        case 'Customer':
+          return CustomerRepositoryV1ApiFp(
+            configuration
+          ).customerRepositoryV1Create(
+            {
+              ...body,
+              email: stringField('email'),
+              firstName: stringField('first_name'),
+              lastName: stringField('last_name'),
+            },
+            options
+          )(fetcher, this.settings.baseUrl);
+        case 'Product':
+          if (typeof body.price !== 'number' || !Number.isFinite(body.price)) {
+            throw new Error('Missing or invalid price');
+          }
+          return ProductRepositoryV1ApiFp(
+            configuration
+          ).productRepositoryV1Create(
+            {
+              ...body,
+              sku: stringField('sku'),
+              name: stringField('name'),
+              price: body.price,
+            },
+            options
+          )(fetcher, this.settings.baseUrl);
+      }
+    });
+  }
+
+  private async runWrite(
+    operation: (fetcher: typeof fetch) => Promise<unknown>
+  ): Promise<{ status: number; body: unknown }> {
+    let status = 0;
+    const authenticatedFetch = this.createFetch(false);
+    const captureFetch: typeof fetch = async (input, init) => {
+      const result = await authenticatedFetch(input, init);
+      status = result.status;
+      return result.status === 204
+        ? new Response('{}', { status: 200 })
+        : result;
+    };
+    try {
+      const body = await operation(captureFetch);
+      return { status, body };
     } catch (error) {
-      if (error instanceof Response) {
-        const text = await error.text();
-        let responseBody: unknown = text;
-        try {
-          responseBody = JSON.parse(text);
-        } catch {
-          // Non-JSON upstream responses are displayed as text.
-        }
-        return { status: error.status, body: responseBody };
+      if (!(error instanceof Response)) throw error;
+      const text = await error.text();
+      let body: unknown = text;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        // Non-JSON upstream responses are displayed as text.
       }
-      throw error;
+      return { status: error.status, body };
     }
   }
 }

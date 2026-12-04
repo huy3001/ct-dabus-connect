@@ -87,7 +87,8 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
       .post('/service/api/dabus/simulate-webhook')
       .send({
         endpoint: 'Order',
-        command: 'Status',
+        method: 'PUT',
+        command: 'Update Order by Order Number',
         identifier: 'o1',
         body: { status: 'processing' },
         queryParams: {},
@@ -109,7 +110,8 @@ describe('POST /service/api/dabus/simulate-webhook', () => {
       .post('/service/api/dabus/simulate-webhook')
       .send({
         endpoint: 'Order',
-        command: 'Status',
+        method: 'PUT',
+        command: 'Update Order by Order Number',
         identifier: 'o1',
         body: { status: 'invalid' },
         queryParams: {},

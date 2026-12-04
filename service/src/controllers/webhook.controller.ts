@@ -5,6 +5,7 @@ import type { ByProjectKeyRequestBuilder } from '@commercetools/platform-sdk/dis
 import { createApiRoot } from '../clients/commercetools';
 import { DabusApiError, getDabusClient } from '../clients/dabus';
 import CustomError from '../errors/custom.error';
+import { mapDabusCategoryToCtDraft } from '../mappers/category.mapper';
 import { logger } from '../utils/logger.utils';
 
 export const CUSTOM_TYPE_KEY = 'dabus-order-sync-metadata';
@@ -31,6 +32,84 @@ const KNOWN_STATUSES = [
   'shipped',
   'returned',
 ];
+
+type SimulationEndpoint =
+  | 'Order'
+  | 'Category'
+  | 'Company'
+  | 'Customer'
+  | 'Product';
+type SimulationMethod = 'POST' | 'PUT';
+
+const COMMAND_BY_ENDPOINT: Record<
+  SimulationEndpoint,
+  Record<SimulationMethod, string>
+> = {
+  Order: {
+    POST: 'Create Order',
+    PUT: 'Update Order by Order Number',
+  },
+  Category: {
+    POST: 'Create Category',
+    PUT: 'Update Category by Name',
+  },
+  Company: {
+    POST: 'Create Company',
+    PUT: 'Update Company by Name',
+  },
+  Customer: {
+    POST: 'Create Customer',
+    PUT: 'Update Customer by Email',
+  },
+  Product: {
+    POST: 'Create Product',
+    PUT: 'Update Product by SKU',
+  },
+};
+
+const CREATE_IDENTIFIER_FIELD: Record<SimulationEndpoint, string> = {
+  Order: 'order_number',
+  Category: 'code',
+  Company: 'name',
+  Customer: 'email',
+  Product: 'sku',
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getUpstreamMessage(body: unknown, status: number): string {
+  if (isRecord(body) && typeof body.message === 'string') return body.message;
+  return status >= 400
+    ? `Upstream request failed with status ${status}`
+    : 'Request completed';
+}
+
+function getErrorDetails(error: unknown): { status: number; message: string } {
+  const details = isRecord(error) ? error : {};
+  const responseDetails = isRecord(details.response) ? details.response : {};
+  const responseData = isRecord(responseDetails.data)
+    ? responseDetails.data
+    : {};
+  const status =
+    typeof responseDetails.status === 'number'
+      ? responseDetails.status
+      : typeof details.statusCode === 'number'
+        ? details.statusCode
+        : error instanceof DabusApiError
+          ? error.status
+          : undefined;
+  return {
+    status: status && status >= 400 ? status : 502,
+    message:
+      typeof responseData.message === 'string'
+        ? responseData.message
+        : error instanceof Error
+          ? error.message
+          : 'Simulation failed',
+  };
+}
 
 function digest(value: string): Buffer {
   return createHash('sha256').update(value).digest();
@@ -154,7 +233,7 @@ export const post = async (request: Request, response: Response) => {
 };
 
 /** POST /service/api/dabus/simulate-webhook */
-export const simulate = async (request: Request, response: Response) => {
+const simulateLegacy = async (request: Request, response: Response) => {
   const raw: unknown = request.body;
   if (typeof raw === 'object' && raw !== null && 'endpoint' in raw) {
     const input = raw as Record<string, unknown>;
@@ -363,3 +442,216 @@ export const simulate = async (request: Request, response: Response) => {
     });
   }
 };
+
+export const simulate = async (request: Request, response: Response) => {
+  if (isRecord(request.body) && 'endpoint' in request.body) {
+    await simulateRestCommand(request, response, request.body);
+    return;
+  }
+  await simulateLegacy(request, response);
+};
+
+async function simulateRestCommand(
+  request: Request,
+  response: Response,
+  input: Record<string, unknown>
+): Promise<void> {
+  const endpoint = input.endpoint;
+  const command = input.command;
+  let identifier =
+    typeof input.identifier === 'string' ? input.identifier.trim() : '';
+  const fail = (
+    status: number,
+    message: string,
+    updatedEntity: unknown = null
+  ) => {
+    response.status(status).json({
+      status,
+      endpoint,
+      command,
+      identifier,
+      outcome: 'failed',
+      message,
+      updatedEntity,
+    });
+  };
+
+  try {
+    if (
+      typeof endpoint !== 'string' ||
+      !Object.prototype.hasOwnProperty.call(COMMAND_BY_ENDPOINT, endpoint) ||
+      typeof command !== 'string' ||
+      (input.method !== 'POST' && input.method !== 'PUT') ||
+      !isRecord(input.body) ||
+      (input.queryParams !== undefined &&
+        (!isRecord(input.queryParams) ||
+          Object.values(input.queryParams).some(
+            (value) => typeof value !== 'string'
+          )))
+    ) {
+      throw new CustomError(400, 'Invalid simulation request');
+    }
+
+    const simulationEndpoint = endpoint as SimulationEndpoint;
+    const method = input.method as SimulationMethod;
+    const expectedCommand = COMMAND_BY_ENDPOINT[simulationEndpoint][method];
+    if (command !== expectedCommand) {
+      throw new CustomError(
+        400,
+        `Command must be "${expectedCommand}" for ${method} ${endpoint}`
+      );
+    }
+    const body = input.body;
+    const query = (input.queryParams ?? {}) as Record<string, string>;
+    if (method === 'POST' && !identifier) {
+      const field = CREATE_IDENTIFIER_FIELD[simulationEndpoint];
+      const value = body[field];
+      identifier = typeof value === 'string' ? value.trim() : '';
+    }
+    if (method === 'PUT' && !identifier) {
+      throw new CustomError(400, 'Identifier is required for update commands');
+    }
+    if (
+      identifier
+        .split(/[\\/]/)
+        .some((segment) => segment === '.' || segment === '..')
+    ) {
+      throw new CustomError(400, 'Invalid identifier');
+    }
+
+    if (simulationEndpoint === 'Order' && method === 'PUT') {
+      const orderBody = {
+        ...body,
+        order_number: body.order_number || identifier,
+      };
+      if (orderBody.order_number !== identifier) {
+        throw new CustomError(400, 'Order number must match the identifier');
+      }
+      const payload = parsePayload(orderBody);
+      const { outcome, order } = await applyStatus(createApiRoot(), payload);
+      const status = outcome === 'not-found' ? 404 : 200;
+      response.status(status).json({
+        status,
+        endpoint,
+        command,
+        identifier,
+        outcome,
+        message:
+          outcome === 'not-found'
+            ? 'Order not found'
+            : outcome === 'unchanged'
+              ? 'No order update was needed or the status has no mapped order state.'
+              : 'Order updated',
+        updatedEntity: order,
+      });
+      return;
+    }
+
+    if (simulationEndpoint === 'Category' && method === 'POST') {
+      const categoryDraft = (() => {
+        try {
+          return mapDabusCategoryToCtDraft(body);
+        } catch (error) {
+          throw new CustomError(
+            400,
+            error instanceof Error ? error.message : 'Invalid Category body'
+          );
+        }
+      })();
+      const { body: createdCategory } = await createApiRoot()
+        .categories()
+        .post({ body: categoryDraft })
+        .execute();
+      response.status(200).json({
+        status: 200,
+        endpoint,
+        command,
+        identifier,
+        outcome: 'created',
+        message: 'Category created in commercetools',
+        updatedEntity: createdCategory,
+      });
+      return;
+    }
+
+    const field = CREATE_IDENTIFIER_FIELD[simulationEndpoint];
+    const updateField =
+      simulationEndpoint === 'Category' ? 'name' : field;
+    const entityBody =
+      method === 'PUT' ? { ...body, [updateField]: identifier } : body;
+    const requiredFields: Partial<Record<SimulationEndpoint, string[]>> = {
+      Order: ['order_number'],
+      Category: ['code'],
+      Company: ['name'],
+      Customer: ['email', 'first_name', 'last_name'],
+      Product: ['sku', 'name'],
+    };
+    const required = requiredFields[simulationEndpoint] ?? [];
+    const orderCustomer = isRecord(entityBody.customer)
+      ? entityBody.customer
+      : undefined;
+    if (
+      required.some(
+        (requiredField) =>
+          typeof entityBody[requiredField] !== 'string' ||
+          !(entityBody[requiredField] as string).trim()
+      ) ||
+      (simulationEndpoint === 'Product' &&
+        (typeof entityBody.price !== 'number' ||
+          !Number.isFinite(entityBody.price))) ||
+      (simulationEndpoint === 'Order' &&
+        (typeof entityBody.status !== 'string' ||
+          !KNOWN_STATUSES.includes(entityBody.status))) ||
+      (simulationEndpoint === 'Order' &&
+        method === 'POST' &&
+        (!orderCustomer ||
+          ['email', 'first_name', 'last_name'].some(
+            (field) =>
+              typeof orderCustomer[field] !== 'string' ||
+              !(orderCustomer[field] as string).trim()
+          )))
+    ) {
+      throw new CustomError(400, `Invalid ${simulationEndpoint} body`);
+    }
+
+    const result =
+      method === 'POST'
+        ? await getDabusClient().createEntity(
+            simulationEndpoint as
+              | 'Order'
+              | 'Company'
+              | 'Customer'
+              | 'Product',
+            entityBody,
+            query
+          )
+        : await getDabusClient().updateEntity(
+            simulationEndpoint,
+            identifier,
+            entityBody,
+            query
+          );
+    const failed = result.status >= 400;
+    response.status(result.status === 204 ? 200 : result.status).json({
+      status: result.status,
+      endpoint,
+      command,
+      identifier,
+      outcome: failed ? 'failed' : method === 'POST' ? 'created' : 'updated',
+      message: failed
+        ? getUpstreamMessage(result.body, result.status)
+        : method === 'POST'
+          ? 'Dabus entity created'
+          : 'Dabus entity updated',
+      updatedEntity: result.body,
+    });
+  } catch (error) {
+    if (error instanceof CustomError) {
+      fail(Number(error.statusCode), error.message);
+      return;
+    }
+    logger.error(`Simulation failed: ${String(error)}`);
+    const details = getErrorDetails(error);
+    fail(details.status, details.message);
+  }
+}
