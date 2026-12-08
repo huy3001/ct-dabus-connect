@@ -14,10 +14,17 @@ describe('REST command simulation', () => {
   const updateEntity = jest.fn();
   const createEntity = jest.fn();
   const categoryPost = jest.fn();
+  const companyPost = jest.fn();
+  const customerPost = jest.fn();
+  const productPost = jest.fn();
+  const orderPost = jest.fn();
+  const productTypesGet = jest.fn();
   const original = process.env.SKIP_MC_AUTH;
+  const originalProductTypeKey = process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY;
 
   beforeEach(() => {
     process.env.SKIP_MC_AUTH = 'true';
+    process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY = '';
     updateEntity.mockReset().mockResolvedValue({
       status: 200,
       body: { success: true },
@@ -26,9 +33,24 @@ describe('REST command simulation', () => {
       status: 201,
       body: { id: 'dabus-entity' },
     });
-    categoryPost
-      .mockReset()
-      .mockReturnValue({ execute: jest.fn().mockResolvedValue({ body: { id: 'ct-category' } }) });
+    categoryPost.mockReset().mockReturnValue({
+      execute: jest.fn().mockResolvedValue({ body: { id: 'ct-category' } }),
+    });
+    for (const post of [companyPost, productPost, orderPost]) {
+      post.mockReset().mockReturnValue({
+        execute: jest.fn().mockResolvedValue({ body: { id: 'ct-id' } }),
+      });
+    }
+    customerPost.mockReset().mockReturnValue({
+      execute: jest
+        .fn()
+        .mockResolvedValue({ body: { customer: { id: 'ct-id' } } }),
+    });
+    productTypesGet.mockReset().mockReturnValue({
+      execute: jest
+        .fn()
+        .mockResolvedValue({ body: { results: [{ id: 'type-id' }] } }),
+    });
     const client = new DabusJobsClient({
       baseUrl: 'https://dabus.example',
       authUrl: 'local-bypass',
@@ -40,12 +62,20 @@ describe('REST command simulation', () => {
     jest.mocked(getDabusClient).mockReturnValue(client);
     jest.mocked(createApiRoot).mockReturnValue({
       categories: () => ({ post: categoryPost }),
+      businessUnits: () => ({ post: companyPost }),
+      customers: () => ({ post: customerPost }),
+      products: () => ({ post: productPost }),
+      productTypes: () => ({ get: productTypesGet }),
+      orders: () => ({ importOrder: () => ({ post: orderPost }) }),
     } as unknown as ReturnType<typeof createApiRoot>);
   });
 
   afterAll(() => {
     if (original === undefined) delete process.env.SKIP_MC_AUTH;
     else process.env.SKIP_MC_AUTH = original;
+    if (originalProductTypeKey === undefined)
+      delete process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY;
+    else process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY = originalProductTypeKey;
   });
 
   it.each([
@@ -128,28 +158,125 @@ describe('REST command simulation', () => {
         },
       },
     ],
-    ['Company', 'Create Company', { name: 'Acme', email: 'a@acme.com' }],
+    [
+      'Company',
+      'Create Company',
+      { identifier: 'acme', name: 'Acme', email: 'a@acme.com' },
+    ],
     [
       'Customer',
       'Create Customer',
-      { email: 'jane@example.com', first_name: 'Jane', last_name: 'Doe' },
+      {
+        identifier: 'example-password',
+        email: 'jane@example.com',
+        first_name: 'Jane',
+        last_name: 'Doe',
+      },
     ],
     ['Product', 'Create Product', { sku: 'SKU-1', name: 'Product', price: 12 }],
-  ])('forwards Create %s using Dabus create operation', async (endpoint, command, body) => {
+  ])('creates %s in commercetools', async (endpoint, command, body) => {
     const result = await request(app)
       .post('/service/api/dabus/simulate-webhook')
       .send({ method: 'POST', endpoint, command, body, queryParams: {} });
 
-    expect(result.status).toBe(201);
+    expect(result.status).toBe(200);
     expect(result.body).toMatchObject({
-      status: 201,
+      status: 200,
       endpoint,
       command,
       outcome: 'created',
-      message: 'Dabus entity created',
-      updatedEntity: { id: 'dabus-entity' },
+      updatedEntity: { id: 'ct-id' },
     });
-    expect(createEntity).toHaveBeenCalledWith(endpoint, body, {});
+    const calls = {
+      Order: orderPost,
+      Company: companyPost,
+      Customer: customerPost,
+      Product: productPost,
+    };
+    expect(calls[endpoint as keyof typeof calls]).toHaveBeenCalledTimes(1);
+    expect(createEntity).not.toHaveBeenCalled();
+  });
+
+  it('uses the configured default Product Type key', async () => {
+    process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY = 'default-type';
+    const result = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({
+        method: 'POST',
+        endpoint: 'Product',
+        command: 'Create Product',
+        body: { sku: 'sku' },
+      });
+    expect(result.status).toBe(200);
+    expect(productPost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: expect.objectContaining({
+          productType: { typeId: 'product-type', key: 'default-type' },
+        }),
+      })
+    );
+    expect(productTypesGet).not.toHaveBeenCalled();
+  });
+
+  it('uses a configured Product Type key and handles a missing type', async () => {
+    const body = {
+      sku: 'sku',
+      name: 'Product',
+      price: 2,
+      product_type_key: 'custom-type',
+    };
+    const payload = {
+      method: 'POST',
+      endpoint: 'Product',
+      command: 'Create Product',
+      body,
+    };
+    expect(
+      (
+        await request(app)
+          .post('/service/api/dabus/simulate-webhook')
+          .send(payload)
+      ).status
+    ).toBe(200);
+    expect(productPost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: expect.objectContaining({
+          productType: { typeId: 'product-type', key: 'custom-type' },
+        }),
+      })
+    );
+    expect(productTypesGet).not.toHaveBeenCalled();
+    productTypesGet.mockReturnValueOnce({
+      execute: jest.fn().mockResolvedValue({ body: { results: [] } }),
+    });
+    const missing = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({ ...payload, body: { ...body, product_type_key: undefined } });
+    expect(missing.status).toBe(400);
+    expect(missing.body.message).toMatch(/No Product Type/);
+  });
+
+  it('returns structured commercetools API errors', async () => {
+    companyPost.mockReturnValueOnce({
+      execute: jest.fn().mockRejectedValue({
+        statusCode: 409,
+        body: { message: 'Duplicate key' },
+      }),
+    });
+    const result = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({
+        method: 'POST',
+        endpoint: 'Company',
+        command: 'Create Company',
+        body: { identifier: 'acme', name: 'Acme', email: 'a@acme.com' },
+      });
+    expect(result.status).toBe(409);
+    expect(result.body).toMatchObject({
+      outcome: 'failed',
+      message: 'Duplicate key',
+      updatedEntity: { message: 'Duplicate key' },
+    });
   });
 
   it('creates a commercetools Category from the Dabus payload', async () => {

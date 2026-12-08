@@ -7,7 +7,7 @@ const isUuid = (value: string): boolean =>
     value
   );
 
-const slugify = (value: string): string =>
+export const slugify = (value: string): string =>
   value
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')

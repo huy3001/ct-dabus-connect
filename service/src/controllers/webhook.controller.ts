@@ -6,6 +6,12 @@ import { createApiRoot } from '../clients/commercetools';
 import { DabusApiError, getDabusClient } from '../clients/dabus';
 import CustomError from '../errors/custom.error';
 import { mapDabusCategoryToCtDraft } from '../mappers/category.mapper';
+import {
+  mapDabusCompanyToCtDraft,
+  mapDabusCustomerToCtDraft,
+  mapDabusOrderToCtDraft,
+  mapDabusProductToCtDraft,
+} from '../mappers/creation.mapper';
 import { logger } from '../utils/logger.utils';
 
 export const CUSTOM_TYPE_KEY = 'dabus-order-sync-metadata';
@@ -34,11 +40,7 @@ const KNOWN_STATUSES = [
 ];
 
 type SimulationEndpoint =
-  | 'Order'
-  | 'Category'
-  | 'Company'
-  | 'Customer'
-  | 'Product';
+  'Order' | 'Category' | 'Company' | 'Customer' | 'Product';
 type SimulationMethod = 'POST' | 'PUT';
 
 const COMMAND_BY_ENDPOINT: Record<
@@ -574,9 +576,100 @@ async function simulateRestCommand(
       return;
     }
 
+    if (method === 'POST') {
+      const field = CREATE_IDENTIFIER_FIELD[simulationEndpoint];
+      const value =
+        simulationEndpoint === 'Company'
+          ? body.identifier || body.name
+          : body[field];
+      identifier = typeof value === 'string' ? value.trim() : '';
+      if (Object.keys(query).length)
+        throw new CustomError(
+          400,
+          'Query parameters are not supported for commercetools creation'
+        );
+
+      const apiRoot = createApiRoot();
+      let updatedEntity: unknown;
+      let message: string;
+      switch (simulationEndpoint) {
+        case 'Company': {
+          const draft = mapDabusCompanyToCtDraft(body);
+          updatedEntity = (
+            await apiRoot.businessUnits().post({ body: draft }).execute()
+          ).body;
+          message = 'Business Unit created in commercetools';
+          break;
+        }
+        case 'Customer': {
+          const draft = mapDabusCustomerToCtDraft(body);
+          updatedEntity = (
+            await apiRoot.customers().post({ body: draft }).execute()
+          ).body.customer;
+          message = 'Customer created in commercetools';
+          break;
+        }
+        case 'Product': {
+          const configuredKey =
+            body.product_type_key ||
+            process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY ||
+            undefined;
+          if (
+            configuredKey &&
+            (typeof configuredKey !== 'string' || !configuredKey.trim())
+          )
+            throw new CustomError(
+              400,
+              'product_type_key must be a non-empty string'
+            );
+          const productType =
+            typeof configuredKey === 'string'
+              ? { typeId: 'product-type' as const, key: configuredKey.trim() }
+              : await (async () => {
+                  const result = await apiRoot
+                    .productTypes()
+                    .get({ queryArgs: { limit: 1 } })
+                    .execute();
+                  const first = result.body.results[0];
+                  if (!first)
+                    throw new CustomError(
+                      400,
+                      'No Product Type exists in the project'
+                    );
+                  return { typeId: 'product-type' as const, id: first.id };
+                })();
+          const draft = mapDabusProductToCtDraft(body, productType, Date.now());
+          updatedEntity = (
+            await apiRoot.products().post({ body: draft }).execute()
+          ).body;
+          message = 'Product created in commercetools';
+          break;
+        }
+        case 'Order': {
+          const draft = mapDabusOrderToCtDraft(body);
+          updatedEntity = (
+            await apiRoot.orders().importOrder().post({ body: draft }).execute()
+          ).body;
+          message = 'Order imported into commercetools';
+          break;
+        }
+        default:
+          throw new CustomError(400, 'Unsupported create endpoint');
+      }
+      response.status(200).json({
+        status: 200,
+        endpoint,
+        command,
+        identifier,
+        outcome: 'created',
+        message,
+        updatedEntity,
+      });
+      return;
+    }
+
     const field = CREATE_IDENTIFIER_FIELD[simulationEndpoint];
-    const updateField =
-      simulationEndpoint === 'Category' ? 'name' : field;
+    const updateField = simulationEndpoint === 'Category' ? 'name' : field;
     const entityBody =
       method === 'PUT' ? { ...body, [updateField]: identifier } : body;
     const requiredFields: Partial<Record<SimulationEndpoint, string[]>> = {
@@ -587,9 +680,6 @@ async function simulateRestCommand(
       Product: ['sku', 'name'],
     };
     const required = requiredFields[simulationEndpoint] ?? [];
-    const orderCustomer = isRecord(entityBody.customer)
-      ? entityBody.customer
-      : undefined;
     if (
       required.some(
         (requiredField) =>
@@ -601,48 +691,27 @@ async function simulateRestCommand(
           !Number.isFinite(entityBody.price))) ||
       (simulationEndpoint === 'Order' &&
         (typeof entityBody.status !== 'string' ||
-          !KNOWN_STATUSES.includes(entityBody.status))) ||
-      (simulationEndpoint === 'Order' &&
-        method === 'POST' &&
-        (!orderCustomer ||
-          ['email', 'first_name', 'last_name'].some(
-            (field) =>
-              typeof orderCustomer[field] !== 'string' ||
-              !(orderCustomer[field] as string).trim()
-          )))
+          !KNOWN_STATUSES.includes(entityBody.status)))
     ) {
       throw new CustomError(400, `Invalid ${simulationEndpoint} body`);
     }
 
-    const result =
-      method === 'POST'
-        ? await getDabusClient().createEntity(
-            simulationEndpoint as
-              | 'Order'
-              | 'Company'
-              | 'Customer'
-              | 'Product',
-            entityBody,
-            query
-          )
-        : await getDabusClient().updateEntity(
-            simulationEndpoint,
-            identifier,
-            entityBody,
-            query
-          );
+    const result = await getDabusClient().updateEntity(
+      simulationEndpoint,
+      identifier,
+      entityBody,
+      query
+    );
     const failed = result.status >= 400;
     response.status(result.status === 204 ? 200 : result.status).json({
       status: result.status,
       endpoint,
       command,
       identifier,
-      outcome: failed ? 'failed' : method === 'POST' ? 'created' : 'updated',
+      outcome: failed ? 'failed' : 'updated',
       message: failed
         ? getUpstreamMessage(result.body, result.status)
-        : method === 'POST'
-          ? 'Dabus entity created'
-          : 'Dabus entity updated',
+        : 'Dabus entity updated',
       updatedEntity: result.body,
     });
   } catch (error) {
@@ -651,6 +720,23 @@ async function simulateRestCommand(
       return;
     }
     logger.error(`Simulation failed: ${String(error)}`);
+    if (input.method === 'POST' && isRecord(error)) {
+      const body = isRecord(error.body) ? error.body : null;
+      const status =
+        typeof error.statusCode === 'number' &&
+        error.statusCode >= 400 &&
+        error.statusCode <= 599
+          ? error.statusCode
+          : 400;
+      const message =
+        typeof body?.message === 'string'
+          ? body.message
+          : error instanceof Error
+            ? error.message
+            : 'commercetools request failed';
+      fail(status, message, body);
+      return;
+    }
     const details = getErrorDetails(error);
     fail(details.status, details.message);
   }
