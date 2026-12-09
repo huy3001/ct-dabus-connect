@@ -7,6 +7,11 @@ import { DabusApiError, getDabusClient } from '../clients/dabus';
 import CustomError from '../errors/custom.error';
 import { mapDabusCategoryToCtDraft } from '../mappers/category.mapper';
 import {
+  mapDabusAttributeToCtDraft,
+  mapDabusInventoryItemToCtDraft,
+  mapDabusInventorySourceToCtDraft,
+} from '../mappers/catalog-inventory.mapper';
+import {
   mapDabusCompanyToCtDraft,
   mapDabusCustomerToCtDraft,
   mapDabusOrderToCtDraft,
@@ -40,7 +45,14 @@ const KNOWN_STATUSES = [
 ];
 
 type SimulationEndpoint =
-  'Order' | 'Category' | 'Company' | 'Customer' | 'Product';
+  | 'Order'
+  | 'Category'
+  | 'Company'
+  | 'Customer'
+  | 'Product'
+  | 'Attribute'
+  | 'Inventory Source'
+  | 'Inventory Item';
 type SimulationMethod = 'POST' | 'PUT';
 
 const COMMAND_BY_ENDPOINT: Record<
@@ -67,6 +79,18 @@ const COMMAND_BY_ENDPOINT: Record<
     POST: 'Create Product',
     PUT: 'Update Product by SKU',
   },
+  Attribute: {
+    POST: 'Create Attribute',
+    PUT: 'Update Attribute by Code'
+  },
+  'Inventory Source': {
+    POST: 'Create Inventory Source',
+    PUT: 'Update Inventory Source by Code',
+  },
+  'Inventory Item': {
+    POST: 'Create Inventory Entry',
+    PUT: 'Update Inventory Entry by SKU',
+  },
 };
 
 const CREATE_IDENTIFIER_FIELD: Record<SimulationEndpoint, string> = {
@@ -75,6 +99,9 @@ const CREATE_IDENTIFIER_FIELD: Record<SimulationEndpoint, string> = {
   Company: 'name',
   Customer: 'email',
   Product: 'sku',
+  Attribute: 'code',
+  'Inventory Source': 'code',
+  'Inventory Item': 'sku',
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -593,6 +620,69 @@ async function simulateRestCommand(
       let updatedEntity: unknown;
       let message: string;
       switch (simulationEndpoint) {
+        case 'Attribute': {
+          const draft = mapDabusAttributeToCtDraft(body);
+          const configuredKey =
+            body.product_type_key ||
+            process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY ||
+            undefined;
+          if (
+            configuredKey &&
+            (typeof configuredKey !== 'string' || !configuredKey.trim())
+          )
+            throw new CustomError(
+              400,
+              'product_type_key must be a non-empty string'
+            );
+          const productTypes = apiRoot.productTypes();
+          const productType =
+            typeof configuredKey === 'string'
+              ? (
+                  await productTypes
+                    .withKey({ key: configuredKey.trim() })
+                    .get()
+                    .execute()
+                ).body
+              : (await productTypes.get({ queryArgs: { limit: 1 } }).execute())
+                  .body.results[0];
+          if (!productType)
+            throw new CustomError(400, 'No Product Type exists in the project');
+          updatedEntity = (
+            await productTypes
+              .withId({ ID: productType.id })
+              .post({
+                body: {
+                  version: productType.version,
+                  actions: [
+                    { action: 'addAttributeDefinition', attribute: draft },
+                  ],
+                },
+              })
+              .execute()
+          ).body;
+          message = `Attribute "${body.code}" added to Product Type "${productType.key || productType.name}"`;
+          break;
+        }
+        case 'Inventory Source': {
+          const draft = mapDabusInventorySourceToCtDraft(body);
+          updatedEntity = (
+            await apiRoot.channels().post({ body: draft }).execute()
+          ).body;
+          message = 'Inventory Channel created in commercetools';
+          break;
+        }
+        case 'Inventory Item': {
+          const draft = mapDabusInventoryItemToCtDraft(
+            body,
+            typeof input.identifier === 'string' ? input.identifier : ''
+          );
+          identifier = draft.key || draft.sku;
+          updatedEntity = (
+            await apiRoot.inventory().post({ body: draft }).execute()
+          ).body;
+          message = 'Inventory Entry created in commercetools';
+          break;
+        }
         case 'Company': {
           const draft = mapDabusCompanyToCtDraft(body);
           updatedEntity = (
@@ -669,6 +759,15 @@ async function simulateRestCommand(
     }
 
     const field = CREATE_IDENTIFIER_FIELD[simulationEndpoint];
+    if (
+      simulationEndpoint === 'Inventory Item' &&
+      (typeof body.source_code !== 'string' ||
+        !body.source_code.trim() ||
+        body.source_code
+          .split(/[\\/]/)
+          .some((part) => part === '.' || part === '..'))
+    )
+      throw new CustomError(400, 'A valid source_code is required');
     const updateField = simulationEndpoint === 'Category' ? 'name' : field;
     const entityBody =
       method === 'PUT' ? { ...body, [updateField]: identifier } : body;
@@ -678,6 +777,9 @@ async function simulateRestCommand(
       Company: ['name'],
       Customer: ['email', 'first_name', 'last_name'],
       Product: ['sku', 'name'],
+      Attribute: ['code', 'type'],
+      'Inventory Source': ['code'],
+      'Inventory Item': ['sku', 'source_code'],
     };
     const required = requiredFields[simulationEndpoint] ?? [];
     if (
@@ -689,6 +791,8 @@ async function simulateRestCommand(
       (simulationEndpoint === 'Product' &&
         (typeof entityBody.price !== 'number' ||
           !Number.isFinite(entityBody.price))) ||
+      (simulationEndpoint === 'Inventory Source' &&
+        typeof entityBody.enabled !== 'boolean') ||
       (simulationEndpoint === 'Order' &&
         (typeof entityBody.status !== 'string' ||
           !KNOWN_STATUSES.includes(entityBody.status)))

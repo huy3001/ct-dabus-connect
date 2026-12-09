@@ -2,6 +2,47 @@ import { DabusJobsClient } from '../../src/clients/dabus';
 
 describe('Dabus generated update client', () => {
   it.each([
+    [
+      'Attribute',
+      'material',
+      { code: 'material', type: 'text', label: 'Material', options: [] },
+      '/attribute/material',
+    ],
+    [
+      'Inventory Source',
+      'warehouse',
+      { code: 'warehouse', enabled: true },
+      '/inventory-source/warehouse',
+    ],
+    [
+      'Inventory Item',
+      'sku/1',
+      { sku: 'sku/1', source_code: 'warehouse', quantity: 3 },
+      '/inventory-source/warehouse/item/sku%2F1',
+    ],
+  ] as const)(
+    'uses the generated %s update operation',
+    async (endpoint, identifier, body, path) => {
+      const fetcher = jest
+        .fn()
+        .mockResolvedValue(new Response('{}', { status: 200 }));
+      const client = new DabusJobsClient(
+        {
+          baseUrl: 'https://dabus.example',
+          authUrl: 'local-bypass',
+          clientId: 'id',
+          clientSecret: 'secret',
+        },
+        fetcher
+      );
+      await client.updateEntity(endpoint, identifier, body, {});
+      expect(fetcher).toHaveBeenCalledWith(
+        `https://dabus.example${path}`,
+        expect.objectContaining({ method: 'PUT', body: JSON.stringify(body) })
+      );
+    }
+  );
+  it.each([
     ['Category', 'A/B', { code: 'cat', name: 'New' }, '/category/A%2FB'],
     ['Company', 'Old name', { name: 'New' }, '/company/Old%20name'],
     [
@@ -145,11 +186,7 @@ describe('Dabus generated update client', () => {
       },
       '/customer',
     ],
-    [
-      'Product',
-      { sku: 'SKU-1', name: 'Sample', price: 99.95 },
-      '/product',
-    ],
+    ['Product', { sku: 'SKU-1', name: 'Sample', price: 99.95 }, '/product'],
   ] as const)(
     'uses the generated %s create operation',
     async (endpoint, body, path) => {

@@ -19,6 +19,10 @@ describe('REST command simulation', () => {
   const productPost = jest.fn();
   const orderPost = jest.fn();
   const productTypesGet = jest.fn();
+  const productTypeByKeyGet = jest.fn();
+  const productTypeUpdate = jest.fn();
+  const channelPost = jest.fn();
+  const inventoryPost = jest.fn();
   const original = process.env.SKIP_MC_AUTH;
   const originalProductTypeKey = process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY;
 
@@ -47,10 +51,25 @@ describe('REST command simulation', () => {
         .mockResolvedValue({ body: { customer: { id: 'ct-id' } } }),
     });
     productTypesGet.mockReset().mockReturnValue({
-      execute: jest
-        .fn()
-        .mockResolvedValue({ body: { results: [{ id: 'type-id' }] } }),
+      execute: jest.fn().mockResolvedValue({
+        body: { results: [{ id: 'type-id', version: 3, name: 'Default' }] },
+      }),
     });
+    productTypeByKeyGet.mockReset().mockReturnValue({
+      execute: jest.fn().mockResolvedValue({
+        body: {
+          id: 'type-id',
+          version: 3,
+          key: 'type-key',
+          name: 'Default',
+        },
+      }),
+    });
+    for (const post of [productTypeUpdate, channelPost, inventoryPost]) {
+      post.mockReset().mockReturnValue({
+        execute: jest.fn().mockResolvedValue({ body: { id: 'created-id' } }),
+      });
+    }
     const client = new DabusJobsClient({
       baseUrl: 'https://dabus.example',
       authUrl: 'local-bypass',
@@ -65,8 +84,14 @@ describe('REST command simulation', () => {
       businessUnits: () => ({ post: companyPost }),
       customers: () => ({ post: customerPost }),
       products: () => ({ post: productPost }),
-      productTypes: () => ({ get: productTypesGet }),
+      productTypes: () => ({
+        get: productTypesGet,
+        withKey: () => ({ get: productTypeByKeyGet }),
+        withId: () => ({ post: productTypeUpdate }),
+      }),
       orders: () => ({ importOrder: () => ({ post: orderPost }) }),
+      channels: () => ({ post: channelPost }),
+      inventory: () => ({ post: inventoryPost }),
     } as unknown as ReturnType<typeof createApiRoot>);
   });
 
@@ -197,6 +222,47 @@ describe('REST command simulation', () => {
     expect(createEntity).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      'Attribute',
+      'Update Attribute by Code',
+      'material',
+      { type: 'text', options: [] },
+    ],
+    [
+      'Inventory Source',
+      'Update Inventory Source by Code',
+      'warehouse',
+      { enabled: true },
+    ],
+    [
+      'Inventory Item',
+      'Update Inventory Entry by SKU',
+      'sku',
+      { source_code: 'warehouse', quantity: 3 },
+    ],
+  ])(
+    'forwards %s updates to Dabus',
+    async (endpoint, command, identifier, body) => {
+      const result = await request(app)
+        .post('/service/api/dabus/simulate-webhook')
+        .send({
+          method: 'PUT',
+          endpoint,
+          command,
+          identifier,
+          body,
+        });
+      expect(result.status).toBe(200);
+      expect(updateEntity).toHaveBeenCalledWith(
+        endpoint,
+        identifier,
+        expect.objectContaining(body),
+        {}
+      );
+    }
+  );
+
   it('uses the configured default Product Type key', async () => {
     process.env.CTP_DEFAULT_PRODUCT_TYPE_KEY = 'default-type';
     const result = await request(app)
@@ -217,7 +283,107 @@ describe('REST command simulation', () => {
     );
     expect(productTypesGet).not.toHaveBeenCalled();
   });
+  it('creates an Attribute on a selected product type with its version', async () => {
+    const result = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({
+        method: 'POST',
+        endpoint: 'Attribute',
+        command: 'Create Attribute',
+        body: {
+          code: 'material',
+          type: 'text',
+          label: 'Material',
+          product_type_key: 'type-key',
+        },
+      });
 
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({
+      identifier: 'material',
+      updatedEntity: { id: 'created-id' },
+      message: 'Attribute "material" added to Product Type "type-key"',
+    });
+    expect(productTypeByKeyGet).toHaveBeenCalled();
+    expect(productTypeUpdate).toHaveBeenCalledWith({
+      body: {
+        version: 3,
+        actions: [
+          {
+            action: 'addAttributeDefinition',
+            attribute: expect.objectContaining({
+              name: 'material',
+              type: { name: 'text' },
+            }),
+          },
+        ],
+      },
+    });
+  });
+
+  it('creates an Attribute on the first Product Type when no key is configured', async () => {
+    const result = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({
+        method: 'POST',
+        endpoint: 'Attribute',
+        command: 'Create Attribute',
+        body: { code: 'material', type: 'text' },
+      });
+    expect(result.status).toBe(200);
+    expect(productTypesGet).toHaveBeenCalledWith({ queryArgs: { limit: 1 } });
+    expect(productTypeByKeyGet).not.toHaveBeenCalled();
+    expect(productTypeUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ body: expect.objectContaining({ version: 3 }) })
+    );
+  });
+
+  it('returns 400 if no Product Type exists for an Attribute', async () => {
+    productTypesGet.mockReturnValueOnce({
+      execute: jest.fn().mockResolvedValue({ body: { results: [] } }),
+    });
+    const result = await request(app)
+      .post('/service/api/dabus/simulate-webhook')
+      .send({
+        method: 'POST',
+        endpoint: 'Attribute',
+        command: 'Create Attribute',
+        body: { code: 'material', type: 'text' },
+      });
+    expect(result.status).toBe(400);
+    expect(productTypeUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'Inventory Source',
+      'Create Inventory Source',
+      { code: 'warehouse' },
+      'warehouse',
+    ],
+    [
+      'Inventory Item',
+      'Create Inventory Entry',
+      { sku: 'sku', source_code: 'warehouse', quantity: 100 },
+      'sku-warehouse',
+    ],
+  ])(
+    'creates %s in commercetools',
+    async (endpoint, command, body, identifier) => {
+      const result = await request(app)
+        .post('/service/api/dabus/simulate-webhook')
+        .send({ method: 'POST', endpoint, command, body });
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({
+        identifier,
+        updatedEntity: { id: 'created-id' },
+        outcome: 'created',
+      });
+      expect(
+        endpoint === 'Inventory Source' ? channelPost : inventoryPost
+      ).toHaveBeenCalledTimes(1);
+    }
+  );
   it('uses a configured Product Type key and handles a missing type', async () => {
     const body = {
       sku: 'sku',

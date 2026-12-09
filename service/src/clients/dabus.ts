@@ -1,5 +1,6 @@
 import {
   Configuration,
+  AttributeRepositoryV1ApiFp,
   CategoryRepositoryV1ApiFp,
   CompanyRepositoryV1ApiFp,
   CustomerRepositoryV1ApiFp,
@@ -8,6 +9,8 @@ import {
   Customer as DabusCustomer,
   InventorySourceItem,
   InventorySourceItemRepositoryV1Api,
+  InventorySourceItemRepositoryV1ApiFp,
+  InventorySourceRepositoryV1ApiFp,
   Order,
   OrderRepositoryV1Api,
   Product,
@@ -37,10 +40,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function requiredString(
-  value: unknown,
-  field: string
-): string {
+function requiredString(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) {
     throw new Error(`Missing or invalid ${field}`);
   }
@@ -73,9 +73,7 @@ function mapOrderInput(body: Record<string, unknown>): Order {
     ...(typeof customerBody.gender === 'number'
       ? { gender: customerBody.gender as DabusCustomer.GenderEnum }
       : {}),
-    ...(typeof customerBody.dob === 'string'
-      ? { dob: customerBody.dob }
-      : {}),
+    ...(typeof customerBody.dob === 'string' ? { dob: customerBody.dob } : {}),
   };
   const status = isOrderStatus(body.status) ? body.status : undefined;
 
@@ -87,9 +85,7 @@ function mapOrderInput(body: Record<string, unknown>): Order {
       : {}),
     ...(status ? { status } : {}),
     ...(typeof body.total === 'number' ? { total: body.total } : {}),
-    ...(typeof body.currency === 'string'
-      ? { currency: body.currency }
-      : {}),
+    ...(typeof body.currency === 'string' ? { currency: body.currency } : {}),
     ...(typeof body.contact_email === 'string'
       ? { contactEmail: body.contact_email }
       : {}),
@@ -370,7 +366,15 @@ export class DabusJobsClient {
   }
 
   async updateEntity(
-    endpoint: 'Order' | 'Category' | 'Company' | 'Customer' | 'Product',
+    endpoint:
+      | 'Order'
+      | 'Category'
+      | 'Company'
+      | 'Customer'
+      | 'Product'
+      | 'Attribute'
+      | 'Inventory Source'
+      | 'Inventory Item',
     identifier: string,
     body: Record<string, unknown>,
     query: Record<string, string>
@@ -388,6 +392,60 @@ export class DabusJobsClient {
     };
     return this.runWrite(async (fetcher) => {
       switch (endpoint) {
+        case 'Attribute': {
+          const optionsList = body.options ?? [];
+          if (
+            !Array.isArray(optionsList) ||
+            optionsList.some(
+              (option: unknown) =>
+                !isRecord(option) ||
+                typeof option.value !== 'string' ||
+                typeof option.label !== 'string'
+            )
+          )
+            throw new Error('Invalid attribute options');
+          const attributeOptions = optionsList.map(
+            (option: { value: string; label: string }) => ({
+              value: option.value,
+              label: option.label,
+            })
+          );
+          return AttributeRepositoryV1ApiFp(
+            configuration
+          ).attributeRepositoryV1Update(
+            {
+              ...body,
+              type: stringField('type'),
+              code: stringField('code'),
+              options: attributeOptions,
+            },
+            identifier,
+            options
+          )(fetcher, this.settings.baseUrl);
+        }
+        case 'Inventory Source':
+          if (typeof body.enabled !== 'boolean')
+            throw new Error('enabled must be a boolean');
+          return InventorySourceRepositoryV1ApiFp(
+            configuration
+          ).inventorySourceRepositoryV1Update(
+            { ...body, code: stringField('code'), enabled: body.enabled },
+            identifier,
+            options
+          )(fetcher, this.settings.baseUrl);
+        case 'Inventory Item':
+          return InventorySourceItemRepositoryV1ApiFp(
+            configuration
+          ).inventorySourceItemRepositoryV1Update(
+            {
+              ...body,
+              sku: stringField('sku'),
+              sourceCode: stringField('source_code'),
+            },
+            stringField('source_code'),
+            identifier,
+            options
+          )(fetcher, this.settings.baseUrl);
         case 'Order':
           return OrderRepositoryV1ApiFp(configuration).orderRepositoryV1Update(
             mapOrderInput({ ...body, order_number: identifier }),
