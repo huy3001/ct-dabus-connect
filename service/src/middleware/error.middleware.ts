@@ -19,6 +19,8 @@ export const errorMiddleware: ErrorRequestHandler = (
     return;
   }
 
+  // eslint-disable-next-line no-console
+  console.error(error);
   res
     .status(500)
     .send(

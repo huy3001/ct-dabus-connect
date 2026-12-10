@@ -1,5 +1,6 @@
 import { CronExpressionParser } from 'cron-parser';
 import { getDabusClient } from '../clients/dabus';
+import { logger } from '../utils/logger.utils';
 
 export interface PastJobItem {
   id: string;
@@ -83,12 +84,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function parseSchedules(value: string | undefined): JobSchedule[] {
-  if (!value) return DEFAULT_SCHEDULES;
+  if (value === undefined) return DEFAULT_SCHEDULES;
+  if (!value.trim()) throw new Error('DABUS_JOB_SCHEDULES_JSON is empty');
   let parsed: unknown;
   try {
     parsed = JSON.parse(value);
   } catch (error) {
-    throw new Error(`DABUS_JOB_SCHEDULES_JSON is not valid JSON: ${String(error)}`);
+    throw new Error(
+      `DABUS_JOB_SCHEDULES_JSON is not valid JSON: ${String(error)}`
+    );
   }
   if (!Array.isArray(parsed)) {
     throw new Error('DABUS_JOB_SCHEDULES_JSON must be an array');
@@ -105,9 +109,7 @@ function parseSchedules(value: string | undefined): JobSchedule[] {
       typeof scheduleLabel !== 'string' ||
       (enabled !== undefined && typeof enabled !== 'boolean')
     ) {
-      throw new Error(
-        `DABUS_JOB_SCHEDULES_JSON[${index}] has invalid fields`
-      );
+      throw new Error(`DABUS_JOB_SCHEDULES_JSON[${index}] has invalid fields`);
     }
     return {
       id,
@@ -123,7 +125,8 @@ function latestTimestamp(items: unknown[]): string | null {
   const timestamps = items.flatMap((item) => {
     if (!isRecord(item)) return [];
     const candidate = item.updatedAt ?? item.createdAt;
-    if (typeof candidate !== 'string' && !(candidate instanceof Date)) return [];
+    if (typeof candidate !== 'string' && !(candidate instanceof Date))
+      return [];
     const date = new Date(candidate);
     return Number.isNaN(date.getTime()) ? [] : [date.getTime()];
   });
@@ -137,40 +140,46 @@ function formatError(error: unknown): string {
   return String(error);
 }
 
-async function loadPastJobs(client: DabusJobsClientLike): Promise<PastJobItem[]> {
+async function loadPastJobs(
+  client: Promise<DabusJobsClientLike>
+): Promise<PastJobItem[]> {
   const definitions: JobDefinition[] = [
     {
       id: 'product-master-sync',
       jobName: 'Product Master Sync',
       entityType: 'products',
-      query: () => client.searchProducts(),
+      query: async () => (await client).searchProducts(),
     },
     {
       id: 'inventory-stock-sync',
       jobName: 'Inventory Stock Sync',
       entityType: 'inventory',
-      query: () => client.searchInventoryItems(),
+      query: async () => (await client).searchInventoryItems(),
     },
     {
       id: 'order-sync',
       jobName: 'Order Sync',
       entityType: 'orders',
-      query: () => client.searchOrders(),
+      query: async () => (await client).searchOrders(),
     },
     {
       id: 'shipment-sync',
       jobName: 'Shipment Sync',
       entityType: 'shipments',
-      query: () => client.searchShipments(),
+      query: async () => (await client).searchShipments(),
     },
   ];
 
   const results = await Promise.allSettled(
-    definitions.map((definition) => definition.query())
+    definitions.map((definition) => Promise.resolve().then(definition.query))
   );
   return results.map((result, index) => {
     const definition = definitions[index];
     if (result.status === 'rejected') {
+      const errorMessage = formatError(result.reason);
+      logger.warn(
+        `Dabus ${definition.entityType} query failed: ${errorMessage}`
+      );
       return {
         id: definition.id,
         jobName: definition.jobName,
@@ -178,7 +187,7 @@ async function loadPastJobs(client: DabusJobsClientLike): Promise<PastJobItem[]>
         lastRunAt: null,
         recordsObserved: 0,
         status: 'FAILED',
-        errorMessage: formatError(result.reason),
+        errorMessage,
       };
     }
     return {
@@ -192,12 +201,11 @@ async function loadPastJobs(client: DabusJobsClientLike): Promise<PastJobItem[]>
   });
 }
 
-function loadUpcomingJobs(
-  schedulesJson: string | undefined,
+function calculateUpcomingJobs(
+  schedules: JobSchedule[],
   now: Date
 ): UpcomingJobItem[] {
-  return parseSchedules(schedulesJson)
-    .filter((schedule) => schedule.enabled)
+  return schedules
     .map((schedule) => {
       const nextRunAt = CronExpressionParser.parse(schedule.cronExpression, {
         currentDate: now,
@@ -218,15 +226,33 @@ function loadUpcomingJobs(
         enabled: schedule.enabled,
         nextRunAt,
       };
-    });
+    })
+    .filter((schedule) => schedule.enabled);
+}
+
+function loadUpcomingJobs(
+  schedulesJson: string | undefined,
+  now: Date
+): UpcomingJobItem[] {
+  try {
+    return calculateUpcomingJobs(parseSchedules(schedulesJson), now);
+  } catch (error) {
+    const message = `Invalid DABUS_JOB_SCHEDULES_JSON; using default schedules: ${formatError(error)}`;
+    logger.warn(message);
+    // eslint-disable-next-line no-console
+    console.warn(message);
+    return calculateUpcomingJobs(DEFAULT_SCHEDULES, now);
+  }
 }
 
 export async function getDabusJobs(
   dependencies: JobsDependencies = {}
 ): Promise<DabusJobsResponse> {
-  const client = dependencies.client ?? getDabusClient();
+  const client = Promise.resolve().then(
+    () => dependencies.client ?? getDabusClient()
+  );
   const now = dependencies.now ?? new Date();
-  const [pastJobs] = await Promise.all([loadPastJobs(client)]);
+  const pastJobs = await loadPastJobs(client);
   return {
     fetchedAt: now.toISOString(),
     pastJobs,

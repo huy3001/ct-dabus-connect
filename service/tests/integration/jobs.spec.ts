@@ -37,6 +37,22 @@ describe('GET /service/api/dabus/jobs', () => {
     expect(response.body).toEqual(result);
   });
 
+  it('logs unexpected errors and returns a diagnostic response', async () => {
+    const error = new Error('Unexpected jobs failure');
+    const log = jest
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+    try {
+      jest.mocked(getDabusJobs).mockRejectedValue(error);
+      const response = await request(app).get('/service/api/dabus/jobs');
+      expect(response.status).toBe(500);
+      expect(response.body).toEqual({ message: error.message });
+      expect(log).toHaveBeenCalledWith('Failed to fetch Dabus jobs:', error);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('returns 401 without a Merchant Center session token', async () => {
     process.env.SKIP_MC_AUTH = 'false';
     process.env.MC_APP_URL = 'https://service.example';
