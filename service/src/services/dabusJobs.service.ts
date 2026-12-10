@@ -140,6 +140,20 @@ function formatError(error: unknown): string {
   return String(error);
 }
 
+function failedJob(definition: JobDefinition, error: unknown): PastJobItem {
+  const errorMessage = formatError(error);
+  logger.warn(`Dabus ${definition.entityType} query failed: ${errorMessage}`);
+  return {
+    id: definition.id,
+    jobName: definition.jobName,
+    entityType: definition.entityType,
+    lastRunAt: null,
+    recordsObserved: 0,
+    status: 'FAILED',
+    errorMessage,
+  };
+}
+
 async function loadPastJobs(
   client: Promise<DabusJobsClientLike>
 ): Promise<PastJobItem[]> {
@@ -171,34 +185,30 @@ async function loadPastJobs(
   ];
 
   const results = await Promise.allSettled(
-    definitions.map((definition) => Promise.resolve().then(definition.query))
+    definitions.map(async (definition): Promise<PastJobItem> => {
+      try {
+        const items = await definition.query();
+        if (!Array.isArray(items)) {
+          throw new Error('Dabus repository response is not an array');
+        }
+        return {
+          id: definition.id,
+          jobName: definition.jobName,
+          entityType: definition.entityType,
+          lastRunAt: latestTimestamp(items),
+          recordsObserved: items.length,
+          status: items.length > 0 ? 'SUCCESS' : 'NO_DATA',
+        };
+      } catch (error) {
+        return failedJob(definition, error);
+      }
+    })
   );
-  return results.map((result, index) => {
-    const definition = definitions[index];
-    if (result.status === 'rejected') {
-      const errorMessage = formatError(result.reason);
-      logger.warn(
-        `Dabus ${definition.entityType} query failed: ${errorMessage}`
-      );
-      return {
-        id: definition.id,
-        jobName: definition.jobName,
-        entityType: definition.entityType,
-        lastRunAt: null,
-        recordsObserved: 0,
-        status: 'FAILED',
-        errorMessage,
-      };
-    }
-    return {
-      id: definition.id,
-      jobName: definition.jobName,
-      entityType: definition.entityType,
-      lastRunAt: latestTimestamp(result.value),
-      recordsObserved: result.value.length,
-      status: result.value.length > 0 ? 'SUCCESS' : 'NO_DATA',
-    };
-  });
+  return results.map((result, index) =>
+    result.status === 'fulfilled'
+      ? result.value
+      : failedJob(definitions[index], result.reason)
+  );
 }
 
 function calculateUpcomingJobs(

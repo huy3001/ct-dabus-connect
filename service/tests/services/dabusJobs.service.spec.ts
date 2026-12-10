@@ -139,6 +139,26 @@ describe('getDabusJobs', () => {
     }
   );
 
+  it('isolates errors while interpreting a repository result', async () => {
+    const client = createClient();
+    client.searchProducts.mockResolvedValue([
+      {
+        sku: 'broken',
+        get updatedAt(): string {
+          throw new Error('Invalid timestamp');
+        },
+      },
+    ]);
+    const response = await getDabusJobs({ client });
+    expect(response.pastJobs[0]).toMatchObject({
+      status: 'FAILED',
+      errorMessage: 'Invalid timestamp',
+      lastRunAt: null,
+      recordsObserved: 0,
+    });
+    expect(response.pastJobs[2].status).toBe('SUCCESS');
+  });
+
   it('calculates the next UTC run from configured cron schedules', async () => {
     const response = await getDabusJobs({
       client: createClient(),

@@ -74,6 +74,106 @@ describe('jobs endpoint resilience', () => {
     );
   });
 
+  it('returns failed jobs when repository responses omit their arrays', async () => {
+    const fetcher = jest
+      .fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>()
+      .mockImplementation(async () => new Response('{}', { status: 200 }));
+    jest.mocked(getDabusClient).mockReturnValue(
+      new DabusJobsClient(
+        {
+          baseUrl: 'https://dabus.example',
+          authUrl: 'local-bypass',
+          clientId: 'test-client',
+          clientSecret: 'test-secret',
+        },
+        fetcher
+      )
+    );
+    const response = await request(app).get('/service/api/dabus/jobs');
+    expect(response.status).toBe(200);
+    expect(response.body.pastJobs).toHaveLength(4);
+    expect(response.body.pastJobs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          entityType: 'products',
+          status: 'FAILED',
+          errorMessage: expect.stringContaining('products array'),
+        }),
+        expect.objectContaining({
+          entityType: 'inventory',
+          status: 'FAILED',
+          errorMessage: expect.stringContaining('inventorySourceItems array'),
+        }),
+        expect.objectContaining({
+          entityType: 'orders',
+          status: 'FAILED',
+          errorMessage: expect.stringContaining('orders array'),
+        }),
+        expect.objectContaining({
+          entityType: 'shipments',
+          status: 'FAILED',
+          errorMessage: expect.stringContaining('shipments array'),
+        }),
+      ])
+    );
+    expect(response.body.upcomingJobs).toHaveLength(3);
+  });
+
+  it('handles direct and data-wrapped bodies while isolating a malformed repository', async () => {
+    const bodies: Record<string, unknown> = {
+      '/products': { products: [{ updated_at: '2026-11-20T12:00:00Z' }] },
+      '/inventory-source/items': { data: { inventory_source_items: [] } },
+      '/orders': { orders: null },
+      '/shipments': {
+        data: { shipments: [{ created_at: '2026-11-20T11:00:00Z' }] },
+      },
+    };
+    const fetcher = jest
+      .fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>()
+      .mockImplementation(async (input) => {
+        const path = new URL(String(input)).pathname;
+        return new Response(JSON.stringify(bodies[path]), { status: 200 });
+      });
+    jest.mocked(getDabusClient).mockReturnValue(
+      new DabusJobsClient(
+        {
+          baseUrl: 'https://dabus.example',
+          authUrl: 'local-bypass',
+          clientId: 'test-client',
+          clientSecret: 'test-secret',
+        },
+        fetcher
+      )
+    );
+    const response = await request(app).get('/service/api/dabus/jobs');
+    expect(response.status).toBe(200);
+    expect(response.body.pastJobs).toEqual([
+      expect.objectContaining({
+        entityType: 'products',
+        status: 'SUCCESS',
+        recordsObserved: 1,
+        lastRunAt: '2026-11-20T12:00:00.000Z',
+      }),
+      expect.objectContaining({
+        entityType: 'inventory',
+        status: 'NO_DATA',
+        recordsObserved: 0,
+      }),
+      expect.objectContaining({
+        entityType: 'orders',
+        status: 'FAILED',
+        lastRunAt: null,
+        recordsObserved: 0,
+      }),
+      expect.objectContaining({
+        entityType: 'shipments',
+        status: 'SUCCESS',
+        recordsObserved: 1,
+        lastRunAt: '2026-11-20T11:00:00.000Z',
+      }),
+    ]);
+  });
+
   it.each([
     '{',
     JSON.stringify([

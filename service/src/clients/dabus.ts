@@ -7,15 +7,12 @@ import {
   OrderRepositoryV1ApiFp,
   ProductRepositoryV1ApiFp,
   Customer as DabusCustomer,
-  InventorySourceItem,
   InventorySourceItemRepositoryV1Api,
   InventorySourceItemRepositoryV1ApiFp,
   InventorySourceRepositoryV1ApiFp,
   Order,
   OrderRepositoryV1Api,
-  Product,
   ProductRepositoryV1Api,
-  Shipment,
   ShipmentRepositoryV1Api,
 } from '../generated/dabus-client';
 import { logger } from '../utils/logger.utils';
@@ -38,6 +35,20 @@ const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getRepositoryItems(response: unknown, field: string): unknown[] {
+  const body =
+    isRecord(response) && field in response
+      ? response
+      : isRecord(response)
+        ? response.data
+        : response;
+  const items = isRecord(body) ? body[field] : undefined;
+  if (!Array.isArray(items)) {
+    throw new DabusApiError(`Dabus response is missing a valid ${field} array`);
+  }
+  return items;
 }
 
 function requiredString(value: unknown, field: string): string {
@@ -309,59 +320,59 @@ export class DabusJobsClient {
     }
   }
 
-  async searchProducts(): Promise<Product[]> {
-    return this.call(
-      async () =>
-        (
-          await this.productsApi.productRepositoryV1Search(
-            undefined,
-            undefined,
-            1,
-            10
-          )
-        ).products
+  async searchProducts(): Promise<unknown[]> {
+    return this.call(async () =>
+      getRepositoryItems(
+        await this.productsApi.productRepositoryV1Search(
+          undefined,
+          undefined,
+          1,
+          10
+        ),
+        'products'
+      )
     );
   }
 
-  async searchInventoryItems(): Promise<InventorySourceItem[]> {
-    return this.call(
-      async () =>
-        (
-          await this.inventoryApi.inventorySourceItemRepositoryV1Search(
-            undefined,
-            undefined,
-            1,
-            10
-          )
-        ).inventorySourceItems
+  async searchInventoryItems(): Promise<unknown[]> {
+    return this.call(async () =>
+      getRepositoryItems(
+        await this.inventoryApi.inventorySourceItemRepositoryV1Search(
+          undefined,
+          undefined,
+          1,
+          10
+        ),
+        'inventorySourceItems'
+      )
     );
   }
 
-  async searchOrders(): Promise<Order[]> {
-    return this.call(
-      async () =>
-        (
-          await this.ordersApi.orderRepositoryV1Search(
-            undefined,
-            undefined,
-            1,
-            10
-          )
-        ).orders
+  async searchOrders(): Promise<unknown[]> {
+    return this.call(async () =>
+      getRepositoryItems(
+        await this.ordersApi.orderRepositoryV1Search(
+          undefined,
+          undefined,
+          1,
+          10
+        ),
+        'orders'
+      )
     );
   }
 
-  async searchShipments(): Promise<Shipment[]> {
-    return this.call(
-      async () =>
-        (
-          await this.shipmentsApi.shipmentRepositoryV1Search(
-            undefined,
-            undefined,
-            1,
-            10
-          )
-        ).shipments
+  async searchShipments(): Promise<unknown[]> {
+    return this.call(async () =>
+      getRepositoryItems(
+        await this.shipmentsApi.shipmentRepositoryV1Search(
+          undefined,
+          undefined,
+          1,
+          10
+        ),
+        'shipments'
+      )
     );
   }
 
